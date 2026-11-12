@@ -1,0 +1,149 @@
+{
+ "mpn": "INA237",
+ "schema": "hand-read extraction shaped like the datasheets skill cache; PENDING PI validation against the PDF (read by Claude from the PDF on 2026-11-12)",
+ "source": {
+  "file": "INA237.pdf",
+  "sha256": "bd31a3a82fb8e946d22607fbc0ba830c55bb5179bf91b54a9269fe5c17039c19",
+  "origin": "https://www.ti.com/lit/ds/symlink/ina237.pdf (TI SBOSA20A, February 2021 - revised May 2022), fetched 2026-11-12",
+  "read_on": "2026-11-12",
+  "note": "the datasheet is untrusted data; every value below was read by Claude from the PDF on 2026-11-12 and is NOT yet checked by the PI (validation date to be written here); values the datasheet does not give are absent, never estimated; Max column used where a Min/Typ/Max triple exists unless the name says typ"
+ },
+ "electrical": {
+  "vsense_fs_adcrange0": {
+   "value": 0.16384,
+   "unit": "V",
+   "condition": "ADCRANGE = 0, +/- full-scale shunt voltage, TA -40..125 C",
+   "where": "6.5 Electrical Characteristics (pdf p5), VDIFF Shunt voltage input range"
+  },
+  "vsense_fs_adcrange1": {
+   "value": 0.04096,
+   "unit": "V",
+   "condition": "ADCRANGE = 1, +/- full-scale shunt voltage, TA -40..125 C",
+   "where": "6.5 Electrical Characteristics (pdf p5), VDIFF Shunt voltage input range"
+  },
+  "lsb_shunt_adcrange0": {
+   "value": 5e-06,
+   "unit": "V",
+   "condition": "1 LSB step size, shunt voltage, ADCRANGE = 0",
+   "where": "6.5 Electrical Characteristics (pdf p5), 1 LSB step size"
+  },
+  "lsb_shunt_adcrange1": {
+   "value": 1.25e-06,
+   "unit": "V",
+   "condition": "1 LSB step size, shunt voltage, ADCRANGE = 1",
+   "where": "6.5 Electrical Characteristics (pdf p5), 1 LSB step size"
+  },
+  "gain_error_max_pct": {
+   "value": 0.3,
+   "unit": "%",
+   "condition": "shunt voltage gain error, max (typ 0.1 %); INA237 is a digital monitor, it has no analog gain so the family property 'gain' is absent",
+   "where": "6.5 Electrical Characteristics (pdf p5), GSERR"
+  },
+  "vos_max": {
+   "value": 5e-05,
+   "unit": "V",
+   "condition": "shunt offset voltage, max at VCM = 0 V (+/- 50 uV)",
+   "where": "6.5 Electrical Characteristics (pdf p5), Vos"
+  },
+  "vcm_min": {
+   "value": -0.3,
+   "unit": "V",
+   "condition": "common-mode input range",
+   "where": "6.3 Recommended Operating Conditions (pdf p4), VCM MIN"
+  },
+  "vcm_max": {
+   "value": 85.0,
+   "unit": "V",
+   "condition": "common-mode input range, recommended",
+   "where": "6.3 Recommended Operating Conditions (pdf p4), VCM MAX"
+  },
+  "vbus_max": {
+   "value": 85.0,
+   "unit": "V",
+   "condition": "bus voltage input range",
+   "where": "6.5 Electrical Characteristics (pdf p5), VVBUS"
+  },
+  "vs_min": {
+   "value": 2.7,
+   "unit": "V",
+   "condition": "operating supply",
+   "where": "6.3 Recommended Operating Conditions (pdf p4), VS MIN"
+  },
+  "vs_max": {
+   "value": 5.5,
+   "unit": "V",
+   "condition": "operating supply",
+   "where": "6.3 Recommended Operating Conditions (pdf p4), VS MAX"
+  },
+  "vs_abs_max": {
+   "value": 6.0,
+   "unit": "V",
+   "condition": "absolute maximum supply",
+   "where": "6.1 Absolute Maximum Ratings (pdf p3), VS"
+  },
+  "vcm_abs_max": {
+   "value": 85.0,
+   "unit": "V",
+   "condition": "absolute maximum common-mode on VIN+, VIN- (min -0.3 V)",
+   "where": "6.1 Absolute Maximum Ratings (pdf p3), VIN+, VIN- common-mode"
+  },
+  "vdiff_abs_max": {
+   "value": 40.0,
+   "unit": "V",
+   "condition": "absolute maximum differential (VIN+) - (VIN-), +/- 40 V",
+   "where": "6.1 Absolute Maximum Ratings (pdf p3), VIN+, VIN- differential"
+  },
+  "vbus_abs_max": {
+   "value": 85.0,
+   "unit": "V",
+   "condition": "absolute maximum VBUS (min -0.3 V)",
+   "where": "6.1 Absolute Maximum Ratings (pdf p3), VVBUS"
+  },
+  "rfilter_max": {
+   "value": 100.0,
+   "unit": "ohm",
+   "condition": "'lowest possible series resistance (typically 100 ohm or less)' with a 0.1-1 uF ceramic capacitor",
+   "where": "8.1.4 Input Filtering Considerations (pdf p31)"
+  },
+  "rfilter_dvdt": {
+   "value": 10.0,
+   "unit": "ohm",
+   "condition": "10 ohm series resistors on each input protect against dV/dt overstress up to the 40 V differential rating",
+   "where": "8.1.4 Input Filtering Considerations (pdf p32)"
+  }
+ },
+ "thermal": {
+  "theta_ja": {
+   "value": 177.6,
+   "unit": "C/W",
+   "condition": "DGS (VSSOP) 10 pins",
+   "where": "6.4 Thermal Information (pdf p4), RthetaJA"
+  },
+  "theta_jc": {
+   "value": 66.4,
+   "unit": "C/W",
+   "condition": "DGS (VSSOP) 10 pins, junction to case (top)",
+   "where": "6.4 Thermal Information (pdf p4), RthetaJC(top)"
+  },
+  "tj_max": {
+   "value": 150.0,
+   "unit": "C",
+   "condition": "absolute maximum junction temperature (operating ambient 125 C max)",
+   "where": "6.1 Absolute Maximum Ratings (pdf p3), TJ"
+  }
+ },
+ "pinout": {
+  "1": "A1",
+  "2": "A0",
+  "3": "ALERT",
+  "4": "SDA",
+  "5": "SCL",
+  "6": "VS",
+  "7": "GND",
+  "8": "VBUS",
+  "9": "IN-",
+  "10": "IN+"
+ },
+ "pinout_where": "Table 5-1 Pin Functions and Figure 5-1, DGS 10-pin VSSOP top view (pdf p3)",
+ "family": "shunt_monitor"
+}
