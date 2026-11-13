@@ -1,0 +1,69 @@
+# Power tree of the BMU v2 board (plan analog-power, T13), read by the
+# `powertree` check of hw-gates: the four battery channels of the schematic
+# (batteries1..4), each with its 2 mohm shunt in series. The maximum current
+# per channel is NOT known: the PI has to provide it, until then every
+# channel reports LOAD-UNKNOWN and the budget counts 0 A. The MCP16331
+# auxiliary supply (U9) and the INA237 supplies are not in this tree yet
+# (no cache for U9 in this repository, supply current of the INA237 absent
+# from its draft cache).
+ta_c = 40.0                 # ambient inside the cabinet, declared (not measured)
+
+[source."/batteries1/+BAT_IN"]
+
+# Shunt R1 (HOVB4026-5W-2MR-1%) of the channel read by U1.
+[[series]]
+ref = "R1"
+in = "/batteries1/+BAT_IN"
+out = "/batteries1/+BATT_SHUNT_OUT"
+r = 0.002
+source = "declared: schematic value HOVB4026-5W-2MR-1% (2 mohm, README: 2 mohm shunt)"
+
+[[load]]
+name = "battery channel 1 current"
+net = "/batteries1/+BATT_SHUNT_OUT"
+source = "to be provided by the PI (maximum current per channel)"
+
+[source."/batteries2/+BAT_IN"]
+
+# Shunt R8 (HOVB4026-5W-2MR-1%) of the channel read by U2.
+[[series]]
+ref = "R8"
+in = "/batteries2/+BAT_IN"
+out = "/batteries2/+BATT_SHUNT_OUT"
+r = 0.002
+source = "declared: schematic value HOVB4026-5W-2MR-1% (2 mohm, README: 2 mohm shunt)"
+
+[[load]]
+name = "battery channel 2 current"
+net = "/batteries2/+BATT_SHUNT_OUT"
+source = "to be provided by the PI (maximum current per channel)"
+
+[source."/batteries3/+BAT_IN"]
+
+# Shunt R46 (HOVB4026-5W-2MR-1%) of the channel read by U3.
+[[series]]
+ref = "R46"
+in = "/batteries3/+BAT_IN"
+out = "/batteries3/+BATT_SHUNT_OUT"
+r = 0.002
+source = "declared: schematic value HOVB4026-5W-2MR-1% (2 mohm, README: 2 mohm shunt)"
+
+[[load]]
+name = "battery channel 3 current"
+net = "/batteries3/+BATT_SHUNT_OUT"
+source = "to be provided by the PI (maximum current per channel)"
+
+[source."/batteries4/+BAT_IN"]
+
+# Shunt R47 (HOVB4026-5W-2MR-1%) of the channel read by U7.
+[[series]]
+ref = "R47"
+in = "/batteries4/+BAT_IN"
+out = "/batteries4/+BATT_SHUNT_OUT"
+r = 0.002
+source = "declared: schematic value HOVB4026-5W-2MR-1% (2 mohm, README: 2 mohm shunt)"
+
+[[load]]
+name = "battery channel 4 current"
+net = "/batteries4/+BATT_SHUNT_OUT"
+source = "to be provided by the PI (maximum current per channel)"

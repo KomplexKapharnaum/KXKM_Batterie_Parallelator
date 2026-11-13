@@ -1,0 +1,22 @@
+# hwgate configuration of the BMU v2 board, power tree only (plan
+# analog-power, T13). The board has no other gate yet. Run with
+#   uv run --project <hw-gates> hwgate run hardware/pcb-bmu-v2
+[board]
+name = "bmu-v2"
+sch = "BMU v2.kicad_sch"
+
+# Battery packs are 24-30 V (README.md: "parallel 24-30V packs"). nom is the
+# middle of that range: a declaration of this file, not a datasheet value.
+[rails]
+"/batteries1/+BAT_IN" = { nom = 27.0, min = 24.0, max = 30.0 }
+"/batteries2/+BAT_IN" = { nom = 27.0, min = 24.0, max = 30.0 }
+"/batteries3/+BAT_IN" = { nom = 27.0, min = 24.0, max = 30.0 }
+"/batteries4/+BAT_IN" = { nom = 27.0, min = 24.0, max = 30.0 }
+
+# The `datasheet` check (shunt_monitor family, INA237, datasheet cache in
+# ../datasheets/extracted/) is not configured yet: it needs the maximum
+# current of each channel (`imax`), which the PI has to provide.
+
+[[check]]
+id = "powertree"
+kind = "powertree"
