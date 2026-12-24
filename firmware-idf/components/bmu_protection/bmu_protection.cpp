@@ -14,8 +14,9 @@ static const char *TAG = "BATT";
 static_assert((long long)BMU_MAX_CURRENT_MA < INA237_CURRENT_FULL_SCALE_MA,
               "BMU_MAX_CURRENT_MA dépasse le courant mesurable par l'INA237");
 static_assert((long long)BMU_OVERCURRENT_FACTOR * BMU_MAX_CURRENT_MA
-                  < 1000LL * INA237_CURRENT_FULL_SCALE_MA,
-              "seuil d'erreur de surintensité non mesurable par l'INA237");
+                  <= 900LL * INA237_CURRENT_FULL_SCALE_MA,
+              "seuil d'erreur de surintensité au-delà de 90 % de la pleine échelle "
+              "INA237 : baisser BMU_MAX_CURRENT_MA ou BMU_OVERCURRENT_FACTOR");
 
 /* Milliseconds since boot */
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }

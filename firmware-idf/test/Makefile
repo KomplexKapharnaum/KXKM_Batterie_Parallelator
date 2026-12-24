@@ -56,7 +56,7 @@ $(OC_GEN)/bmu_kconfig.h: ../components/bmu_config/Kconfig
 	awk '$$1=="config" {n=$$2} $$1=="default" && n!="" && $$2 ~ /^[0-9]+$$/ {print "#define CONFIG_" n " " $$2; n=""}' $< > $@
 
 $(BUILD)/test_overcurrent: $(OC_SRC) $(OC_GEN)/bmu_kconfig.h download_unity
-	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) -Wno-missing-field-initializers $(UNITY_INC) $(OC_INC) -o $@ $(OC_SRC) $(UNITY_SRC)
+	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) -DCONFIG_BMU_I2C_BB_ENABLED=1 -Wno-missing-field-initializers $(UNITY_INC) $(OC_INC) -o $@ $(OC_SRC) $(UNITY_SRC)
 
 run: $(BINS)
 	@echo "=== Running all host tests ==="

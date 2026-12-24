@@ -9,6 +9,9 @@
  * CURRENT = VSHUNT × 4096 / SHUNT_CAL est déduit des Eq. 1-3 ; la fiche ne
  * dit pas ce que fait CURRENT en cas de dépassement, le modèle l'écrête.
  *
+ * Des pannes d'écriture (NACK, valeur perdue ou altérée) sont injectées pour
+ * vérifier la relecture, sur le bus matériel et sur le bus bit-bang.
+ *
  * -DTEST_MAX_CURRENT_A=10.0f rejoue l'ancienne échelle : le test doit échouer.
  */
 #include "unity.h"
@@ -35,7 +38,10 @@ typedef struct {
     uint16_t config, adc_config, shunt_cal;
     double   current_a;
     double   bus_v;
+    int      fault_reg;   /* registre dont l'écriture est fautive, -1 = aucun */
+    int      fault;       /* FAULT_* */
 } fake_ina_t;
+enum { FAULT_NACK, FAULT_LOST, FAULT_CORRUPT };
 static fake_ina_t chip[NB_BAT];
 
 static void chip_reset(fake_ina_t *c)
@@ -69,6 +75,28 @@ static uint16_t chip_read(const fake_ina_t *c, uint8_t reg)
     }
 }
 
+/* Le reset logiciel (CONFIG bit 15) n'est jamais fautif. */
+static esp_err_t chip_write(fake_ina_t *c, uint8_t reg, uint16_t v)
+{
+    if (reg == INA237_REG_CONFIG && (v & INA237_CONFIG_RST)) {
+        chip_reset(c);
+        return ESP_OK;
+    }
+    if (reg == c->fault_reg) {
+        if (c->fault == FAULT_NACK) return ESP_FAIL;
+        if (c->fault == FAULT_LOST) return ESP_OK;
+        v ^= 0x0001;
+    }
+    if (reg == INA237_REG_CONFIG) {
+        c->config = v;
+    } else if (reg == INA237_REG_ADC_CONFIG) {
+        c->adc_config = v;
+    } else if (reg == INA237_REG_SHUNT_CAL) {
+        c->shunt_cal = v & 0x7FFF;
+    }
+    return ESP_OK;
+}
+
 static fake_ina_t *to_chip(i2c_master_dev_handle_t d) { return static_cast<fake_ina_t *>(d); }
 
 esp_err_t bmu_i2c_add_device(i2c_master_bus_handle_t, uint8_t addr, i2c_master_dev_handle_t *dev)
@@ -80,16 +108,7 @@ esp_err_t bmu_i2c_add_device(i2c_master_bus_handle_t, uint8_t addr, i2c_master_d
 esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t) { return ESP_OK; }
 esp_err_t i2c_master_transmit(i2c_master_dev_handle_t d, const uint8_t *tx, size_t, int)
 {
-    fake_ina_t *c = to_chip(d);
-    const uint16_t v = (uint16_t)((tx[1] << 8) | tx[2]);
-    if (tx[0] == INA237_REG_CONFIG) {
-        if (v & INA237_CONFIG_RST) chip_reset(c); else c->config = v;
-    } else if (tx[0] == INA237_REG_ADC_CONFIG) {
-        c->adc_config = v;
-    } else if (tx[0] == INA237_REG_SHUNT_CAL) {
-        c->shunt_cal = v & 0x7FFF;
-    }
-    return ESP_OK;
+    return chip_write(to_chip(d), tx[0], (uint16_t)((tx[1] << 8) | tx[2]));
 }
 esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t d, const uint8_t *tx, size_t,
                                       uint8_t *rx, size_t, int)
@@ -110,9 +129,23 @@ void bmu_i2c_health_record_success(bmu_device_health_t *) {}
 void bmu_i2c_health_record_failure(bmu_device_health_t *) {}
 bool bmu_i2c_health_is_critical(const bmu_device_health_t *) { return false; }
 bool bmu_balancer_is_off(uint8_t) { return false; }
-#if CONFIG_BMU_RINT_ENABLED
-esp_err_t bmu_rint_on_disconnect(uint8_t, float, float) { return ESP_OK; }
-#endif
+/* Signature vérifiée contre bmu_rint.h, inclus en tête. */
+void bmu_rint_on_disconnect(uint8_t, float, float) {}
+
+/* Bus bit-bang : les mêmes puces simulées. */
+esp_err_t bmu_i2c_bb_read_reg16(bmu_i2c_bb_handle_t, uint8_t addr, uint8_t reg, uint16_t *value)
+{
+    *value = chip_read(&chip[addr - 0x40], reg);
+    return ESP_OK;
+}
+esp_err_t bmu_i2c_bb_write_reg16(bmu_i2c_bb_handle_t, uint8_t addr, uint8_t reg, uint16_t value)
+{
+    return chip_write(&chip[addr - 0x40], reg, value);
+}
+bool bmu_i2c_bb_probe(bmu_i2c_bb_handle_t, uint8_t addr)
+{
+    return addr >= 0x40 && addr < 0x40 + NB_BAT;
+}
 
 static bool mosfet_on[NB_BAT];
 esp_err_t bmu_tca9535_switch_battery(bmu_tca9535_handle_t *, uint8_t ch, bool on) { mosfet_on[ch] = on; return ESP_OK; }
@@ -142,6 +175,7 @@ void setUp(void)
         chip_reset(&chip[i]);
         chip[i].current_a = 0.0;
         chip[i].bus_v = 27.0;
+        chip[i].fault_reg = -1;
     }
 }
 void tearDown(void) {}
@@ -208,6 +242,84 @@ void test_init_over_previous_10a_calibration(void)
     expect(LIMIT_A + 0.1, BMU_STATE_DISCONNECTED, false);
 }
 
+/* Un capteur dont la configuration n'est pas relue à l'identique est refusé. */
+static void expect_refused(int reg, int fault, esp_err_t expected)
+{
+    chip[0].fault_reg = reg;
+    chip[0].fault = fault;
+    bmu_ina237_t dev;
+    TEST_ASSERT_EQUAL(expected, bmu_ina237_init(NULL, 0x40, INA237_SHUNT_RESISTANCE_UOHM,
+                                                TEST_MAX_CURRENT_A, &dev));
+    TEST_ASSERT_FALSE(dev.ready);
+    TEST_ASSERT_NULL(dev.dev);
+}
+
+void test_config_write_nack_refused(void)
+{
+    expect_refused(INA237_REG_CONFIG, FAULT_NACK, ESP_FAIL);
+}
+void test_config_write_lost_refused(void)
+{
+    expect_refused(INA237_REG_CONFIG, FAULT_LOST, ESP_ERR_INVALID_RESPONSE);
+}
+void test_config_corrupted_refused(void)
+{
+    expect_refused(INA237_REG_CONFIG, FAULT_CORRUPT, ESP_ERR_INVALID_RESPONSE);
+}
+void test_shunt_cal_corrupted_refused(void)
+{
+    expect_refused(INA237_REG_SHUNT_CAL, FAULT_CORRUPT, ESP_ERR_INVALID_RESPONSE);
+}
+void test_adc_config_write_lost_refused(void)
+{
+    expect_refused(INA237_REG_ADC_CONFIG, FAULT_LOST, ESP_ERR_INVALID_RESPONSE);
+}
+void test_scan_skips_refused_sensor(void)
+{
+    chip[1].fault_reg = INA237_REG_CONFIG;
+    chip[1].fault = FAULT_LOST;
+    uint8_t nb = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_ina237_scan_init(NULL, INA237_SHUNT_RESISTANCE_UOHM,
+                                                   TEST_MAX_CURRENT_A, ina, &nb));
+    TEST_ASSERT_EQUAL(NB_BAT - 1, nb);
+}
+
+static esp_err_t bb_init(bmu_ina237_bb_t *dev)
+{
+    return bmu_ina237_bb_init(NULL, 0x40, INA237_SHUNT_RESISTANCE_UOHM, TEST_MAX_CURRENT_A, dev);
+}
+
+static void expect_bb_refused(int reg, int fault, esp_err_t expected)
+{
+    chip[0].fault_reg = reg;
+    chip[0].fault = fault;
+    bmu_ina237_bb_t dev;
+    TEST_ASSERT_EQUAL(expected, bb_init(&dev));
+    TEST_ASSERT_FALSE(dev.ready);
+}
+
+void test_bb_init_reads_current(void)
+{
+    bmu_ina237_bb_t dev;
+    TEST_ASSERT_EQUAL(ESP_OK, bb_init(&dev));
+    chip[0].current_a = 5.0;
+    float i = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_ina237_bb_read_current(&dev, &i));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 5.0f, i);
+}
+void test_bb_config_write_lost_refused(void)
+{
+    expect_bb_refused(INA237_REG_CONFIG, FAULT_LOST, ESP_ERR_INVALID_RESPONSE);
+}
+void test_bb_shunt_cal_corrupted_refused(void)
+{
+    expect_bb_refused(INA237_REG_SHUNT_CAL, FAULT_CORRUPT, ESP_ERR_INVALID_RESPONSE);
+}
+void test_bb_adc_config_write_nack_refused(void)
+{
+    expect_bb_refused(INA237_REG_ADC_CONFIG, FAULT_NACK, ESP_FAIL);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -222,5 +334,15 @@ int main(void)
     RUN_TEST(test_short_circuit_range_not_discarded);
     RUN_TEST(test_init_from_power_on_reset);
     RUN_TEST(test_init_over_previous_10a_calibration);
+    RUN_TEST(test_config_write_nack_refused);
+    RUN_TEST(test_config_write_lost_refused);
+    RUN_TEST(test_config_corrupted_refused);
+    RUN_TEST(test_shunt_cal_corrupted_refused);
+    RUN_TEST(test_adc_config_write_lost_refused);
+    RUN_TEST(test_scan_skips_refused_sensor);
+    RUN_TEST(test_bb_init_reads_current);
+    RUN_TEST(test_bb_config_write_lost_refused);
+    RUN_TEST(test_bb_shunt_cal_corrupted_refused);
+    RUN_TEST(test_bb_adc_config_write_nack_refused);
     return UNITY_END();
 }
