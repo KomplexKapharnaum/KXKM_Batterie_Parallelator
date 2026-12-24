@@ -97,10 +97,30 @@ bool bmu_protection_topology_complete(const bmu_ina237_t *ina, uint8_t nb_ina,
     return any;
 }
 
+/* La tâche de protection peut lire les tableaux pendant que le hotplug les
+ * modifie (préemption ou second cœur) : compteur de séquence, impair pendant la
+ * modification. */
 bool bmu_protection_topology_ok(const bmu_protection_ctx_t *ctx)
 {
-    return bmu_protection_topology_complete(ctx->ina_devices, ctx->nb_ina,
-                                            ctx->tca_devices, ctx->nb_tca);
+    const uint32_t seq = __atomic_load_n(&ctx->topology_seq, __ATOMIC_SEQ_CST);
+    if (seq & 1) return ctx->topology_held_ok;
+    const bool ok = bmu_protection_topology_complete(ctx->ina_devices, ctx->nb_ina,
+                                                     ctx->tca_devices, ctx->nb_tca);
+    if (__atomic_load_n(&ctx->topology_seq, __ATOMIC_SEQ_CST) != seq) {
+        return ctx->topology_held_ok;
+    }
+    return ok;
+}
+
+void bmu_protection_topology_update_begin(bmu_protection_ctx_t *ctx)
+{
+    ctx->topology_held_ok = bmu_protection_topology_ok(ctx);
+    __atomic_add_fetch(&ctx->topology_seq, 1, __ATOMIC_SEQ_CST);
+}
+
+void bmu_protection_topology_update_end(bmu_protection_ctx_t *ctx)
+{
+    __atomic_add_fetch(&ctx->topology_seq, 1, __ATOMIC_SEQ_CST);
 }
 
 bool bmu_protection_channel_present(const bmu_protection_ctx_t *ctx, int idx)

@@ -40,6 +40,8 @@ typedef struct {
     uint8_t               imbalance_count[BMU_MAX_BATTERIES]; /**< Consecutive imbalance cycles */
     uint8_t               v_suspect_count[BMU_MAX_BATTERIES]; /**< Tensions suspectes consécutives */
     bool                  channel_hold[BMU_MAX_BATTERIES];  /**< Sondage hotplug raté : voie tenue coupée */
+    uint32_t              topology_seq;     /**< Impair : le hotplug modifie la topologie */
+    bool                  topology_held_ok; /**< Verdict servi pendant la modification */
     bmu_device_health_t   ina_health[BMU_MAX_BATTERIES];     /**< Per-INA I2C health score */
 
     uint32_t              off_fail_count[BMU_MAX_BATTERIES]; /**< Ordres OFF non confirmés */
@@ -75,6 +77,12 @@ void bmu_protection_place_by_address(bmu_ina237_t ina[BMU_MAX_BATTERIES], uint8_
 bool bmu_protection_topology_complete(const bmu_ina237_t *ina, uint8_t nb_ina,
                                       const bmu_tca9535_handle_t *tca, uint8_t nb_tca);
 bool bmu_protection_topology_ok(const bmu_protection_ctx_t *ctx);
+
+/** Encadrent une modification des tableaux par le hotplug (seul appelant) :
+ *  entre les deux, bmu_protection_topology_ok() rend le verdict d'avant, pour
+ *  qu'une carte à moitié publiée ou retirée ne coupe pas les autres. */
+void bmu_protection_topology_update_begin(bmu_protection_ctx_t *ctx);
+void bmu_protection_topology_update_end(bmu_protection_ctx_t *ctx);
 
 /** Vrai si la voie a son capteur et son TCA9535. */
 bool bmu_protection_channel_present(const bmu_protection_ctx_t *ctx, int battery_idx);

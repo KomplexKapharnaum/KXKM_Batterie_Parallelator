@@ -232,6 +232,9 @@ static int scan_new_ina(void)
         }
         ESP_LOGI(TAG, "NEW INA237 @ 0x%02X → slot %d", addr, i);
         grow_boards(i / 4 + 1);
+        /* Voie tenue coupée jusqu'à la fin du balayage : sa carte n'est peut-être
+         * pas encore complète. */
+        s_cfg.prot->channel_hold[i] = true;
         /* ready en dernier : la tâche de protection lit l'emplacement */
         dev.ready = false;
         s_cfg.ina_devices[i] = dev;
@@ -321,13 +324,19 @@ void bmu_hotplug_scan_once(void)
 
     /* Phase 1: cut, then remove devices that stopped responding */
     apply_holds();
+    /* Une carte retirée ou revenue est publiée d'un bloc : la validité de la
+     * topologie n'est réévaluée qu'à la fin de chaque phase. */
+    bmu_protection_topology_update_begin(s_cfg.prot);
     int rm_ina = remove_gone_ina();
     int rm_tca = remove_gone_tca();
+    bmu_protection_topology_update_end(s_cfg.prot);
 
     /* Phase 2: Discover new or returning devices */
+    bmu_protection_topology_update_begin(s_cfg.prot);
     int add_tca = scan_new_tca();
     int add_ina = scan_new_ina();
-    apply_holds();
+    bmu_protection_topology_update_end(s_cfg.prot);
+    apply_holds(); /* libère les voies arrivées pendant ce balayage */
 
     uint8_t nb_ina = *s_cfg.nb_ina;
     uint8_t nb_tca = *s_cfg.nb_tca;

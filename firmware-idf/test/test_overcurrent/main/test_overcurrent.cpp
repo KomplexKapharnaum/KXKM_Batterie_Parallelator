@@ -165,7 +165,17 @@ esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t d, const uint8_t *
 
 /* ── Stubs des autres composants ───────────────────────────────────── */
 esp_err_t bmu_i2c_lock(void) { return ESP_OK; }
-void bmu_i2c_unlock(void) {}
+/* Point de préemption : une tâche plus prioritaire peut passer dès qu'un
+ * verrou I2C est rendu. */
+static void (*preempt_hook)(void);
+void bmu_i2c_unlock(void)
+{
+    static bool inside;
+    if (preempt_hook == NULL || inside) return;
+    inside = true;
+    preempt_hook();
+    inside = false;
+}
 void bmu_i2c_record_success(void) {}
 void bmu_i2c_record_failure(void) {}
 esp_err_t bmu_i2c_bus_recover(void) { return ESP_OK; }
@@ -233,6 +243,7 @@ void setUp(void)
     fake_us = 0;
     for (int i = 0; i < NB_CHIP; i++) {
         probe_fails[i] = false;
+        preempt_hook = NULL;
         chip_present[i] = i < NB_BAT;
         chip_reset(&chip[i]);
         chip[i].current_a = 0.0;
@@ -778,6 +789,84 @@ void test_lost_expander_is_cut_retried_and_reinitialised(void)
     expect_on_mask(0xFF);
 }
 
+/* Carte 2 retirée puis revenue en entier : la protection, qui préempte le
+ * hotplug à tout moment, ne doit ni couper la carte 1 ni ouvrir une voie de la
+ * carte 2 tant qu'elle n'est pas complète. */
+static bool board1_cut, board2_closed_early;
+static void protection_preempts(void)
+{
+    run_cycles(1);
+    for (int i = 0; i < NB_BAT; i++) if (!mosfet_on(i)) board1_cut = true;
+    if (!bmu_protection_topology_complete(&ina2[4], 4, &tca2[1], 1)) {
+        for (int i = NB_BAT; i < NB_CHIP; i++) if (mosfet_on(i)) board2_closed_early = true;
+    }
+}
+
+static void board2_on_bus(bool present)
+{
+    tca_on_bus[1] = present;
+    for (int i = NB_BAT; i < NB_CHIP; i++) chip_present[i] = present;
+}
+
+static void expect_board1_untouched(void)
+{
+    TEST_ASSERT_FALSE_MESSAGE(board1_cut, "une voie de la carte 1 a été coupée");
+    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_EQUAL(1, prot.nb_switch[i]);
+}
+
+void test_whole_board_removal_leaves_other_board_alone(void)
+{
+    connected2();
+    later();
+    board1_cut = board2_closed_early = false;
+    board2_on_bus(false);
+    preempt_hook = protection_preempts;
+    scans(3);
+    preempt_hook = NULL;
+    run_cycles(2);
+    TEST_ASSERT_TRUE(tca2[1].lost);
+    TEST_ASSERT_FALSE(ina2[4].ready);
+    expect_board1_untouched();
+}
+
+void test_whole_board_return_leaves_other_board_alone(void)
+{
+    connected2();
+    board2_on_bus(false);
+    scans(3);
+    later();
+    run_cycles(2);
+    /* le retrait est posé : la carte 1 est connectée avant le retour */
+    for (int i = 0; i < NB_BAT; i++) { prot.nb_switch[i] = 0; prot.battery_state[i] = BMU_STATE_DISCONNECTED; }
+    run_cycles(2);
+    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_TRUE(mosfet_on(i));
+    later();
+    board1_cut = board2_closed_early = false;
+    board2_on_bus(true);
+    preempt_hook = protection_preempts;
+    scans(1);
+    preempt_hook = NULL;
+    TEST_ASSERT_TRUE(topo_ok2);
+    expect_board1_untouched();
+    TEST_ASSERT_FALSE_MESSAGE(board2_closed_early, "carte incomplète avec une voie fermée");
+    run_cycles(2);
+    expect_on_mask(0xFF);
+}
+
+/* Une carte qui revient incomplète coupe tout, comme avant. */
+void test_board_returning_incomplete_cuts_everything(void)
+{
+    connected2();
+    board2_on_bus(false);
+    scans(3);
+    board2_on_bus(true);
+    chip_present[6] = false;
+    scans(1);
+    TEST_ASSERT_FALSE(topo_ok2);
+    run_cycles(1);
+    expect_on_mask(0x00);
+}
+
 void test_bus_error_removes_nothing(void)
 {
     connected2();
@@ -853,6 +942,9 @@ int main(void)
     RUN_TEST(test_return_resets_a_stale_connected_state);
     RUN_TEST(test_protection_never_closes_an_empty_slot);
     RUN_TEST(test_lost_expander_is_cut_retried_and_reinitialised);
+    RUN_TEST(test_whole_board_removal_leaves_other_board_alone);
+    RUN_TEST(test_whole_board_return_leaves_other_board_alone);
+    RUN_TEST(test_board_returning_incomplete_cuts_everything);
     RUN_TEST(test_bus_error_removes_nothing);
     RUN_TEST(test_empty_slot_reports_no_stale_measure);
     return UNITY_END();
