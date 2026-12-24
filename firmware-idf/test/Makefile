@@ -12,7 +12,8 @@ BUILD     = build
 COMP_INC  = -I../components/bmu_types/include
 
 TESTS = test_protection test_vrm_topics test_ble_victron test_config_labels test_vedirect_parser test_i2c_bitbang \
-        test_balancer_logic test_ble_soh test_health_score test_rint test_snapshot test_victron_gatt test_victron_scan
+        test_balancer_logic test_ble_soh test_health_score test_rint test_snapshot test_victron_gatt test_victron_scan \
+        test_overcurrent
 BINS  = $(addprefix $(BUILD)/,$(TESTS))
 
 .PHONY: all clean download_unity run
@@ -39,6 +40,23 @@ $(BUILD)/test_ble_soh: test_ble_soh/main/test_ble_soh.cpp download_unity
 	@mkdir -p $(BUILD)
 	@printf 'extern "C" void app_main(void);\nextern "C" void setUp(void) {}\nextern "C" void tearDown(void) {}\nint main(void) { app_main(); return 0; }\n' > $(BUILD)/test_ble_soh_main.cpp
 	$(CXX) $(CXXFLAGS) $(UNITY_INC) -o $@ test_ble_soh/main/test_ble_soh.cpp $(BUILD)/test_ble_soh_main.cpp $(UNITY_SRC)
+
+# test_overcurrent : compile les vrais composants INA237 + protection sur hôte.
+# Les CONFIG_BMU_* viennent des défauts du Kconfig réel de bmu_config.
+# EXTRA_CXXFLAGS=-DTEST_MAX_CURRENT_A=10.0f rejoue l'ancienne échelle.
+OC_GEN = $(BUILD)/overcurrent
+OC_INC = -Itest_overcurrent/stubs -I$(OC_GEN) \
+         $(foreach c,types config ina237 protection tca9535 balancer rint i2c i2c_bitbang,-I../components/bmu_$(c)/include)
+OC_SRC = test_overcurrent/main/test_overcurrent.cpp \
+         ../components/bmu_ina237/bmu_ina237.cpp \
+         ../components/bmu_protection/bmu_protection.cpp
+
+$(OC_GEN)/bmu_kconfig.h: ../components/bmu_config/Kconfig
+	@mkdir -p $(OC_GEN)
+	awk '$$1=="config" {n=$$2} $$1=="default" && n!="" && $$2 ~ /^[0-9]+$$/ {print "#define CONFIG_" n " " $$2; n=""}' $< > $@
+
+$(BUILD)/test_overcurrent: $(OC_SRC) $(OC_GEN)/bmu_kconfig.h download_unity
+	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) -Wno-missing-field-initializers $(UNITY_INC) $(OC_INC) -o $@ $(OC_SRC) $(UNITY_SRC)
 
 run: $(BINS)
 	@echo "=== Running all host tests ==="

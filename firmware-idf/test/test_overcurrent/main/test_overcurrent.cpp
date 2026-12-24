@@ -1,0 +1,226 @@
+/**
+ * Test hôte de la chaîne surintensité : compile les VRAIS bmu_ina237.cpp et
+ * bmu_protection.cpp. Seuls le matériel (puces INA237 simulées au niveau
+ * registre, TCA9535) et FreeRTOS/ESP-IDF sont remplacés.
+ *
+ * Modèle INA237 (TI SBOSA20A) : plages ±163,84 / ±40,96 mV (Table 8-1),
+ * LSB shunt 5 / 1,25 µV, SHUNT_CAL = 819,2e6 × CURRENT_LSB × R (×4 si
+ * ADCRANGE=1, Eq. 1), valeurs de reset (Tables 7-5, 7-6, 7-7).
+ * CURRENT = VSHUNT × 4096 / SHUNT_CAL est déduit des Eq. 1-3 ; la fiche ne
+ * dit pas ce que fait CURRENT en cas de dépassement, le modèle l'écrête.
+ *
+ * -DTEST_MAX_CURRENT_A=10.0f rejoue l'ancienne échelle : le test doit échouer.
+ */
+#include "unity.h"
+#include "bmu_protection.h"
+#include "bmu_balancer.h"
+#include "bmu_i2c.h"
+#include "bmu_rint.h"
+#include <cmath>
+#include <cstring>
+
+#ifndef TEST_MAX_CURRENT_A
+#ifdef INA237_CURRENT_FULL_SCALE_A
+#define TEST_MAX_CURRENT_A INA237_CURRENT_FULL_SCALE_A  /* comme main.cpp */
+#else
+#define TEST_MAX_CURRENT_A 10.0f                        /* code d'origine */
+#endif
+#endif
+
+#define NB_BAT  4
+#define R_SHUNT 0.002   /* HOVB4026 / HOSS3920 2MR, schémas hardware/ */
+
+/* ── Puces INA237 simulées ─────────────────────────────────────────── */
+typedef struct {
+    uint16_t config, adc_config, shunt_cal;
+    double   current_a;
+    double   bus_v;
+} fake_ina_t;
+static fake_ina_t chip[NB_BAT];
+
+static void chip_reset(fake_ina_t *c)
+{
+    c->config     = 0x0000;
+    c->adc_config = 0xFB68;
+    c->shunt_cal  = 0x1000;
+}
+
+static int32_t clamp16(double v)
+{
+    if (v > 32767.0)  return 32767;
+    if (v < -32768.0) return -32768;
+    return (int32_t)lround(v);
+}
+
+static uint16_t chip_read(const fake_ina_t *c, uint8_t reg)
+{
+    const double lsb_v = (c->config & INA237_CONFIG_ADCRANGE_1) ? 1.25e-6 : 5e-6;
+    const int32_t vshunt = clamp16(c->current_a * R_SHUNT / lsb_v);
+    switch (reg) {
+    case INA237_REG_CONFIG:          return c->config;
+    case INA237_REG_ADC_CONFIG:      return c->adc_config;
+    case INA237_REG_SHUNT_CAL:       return c->shunt_cal;
+    case INA237_REG_VBUS:            return (uint16_t)lround(c->bus_v / 3.125e-3);
+    case INA237_REG_CURRENT:
+        return (uint16_t)(int16_t)(c->shunt_cal ? clamp16(vshunt * 4096.0 / c->shunt_cal) : 0);
+    case INA237_REG_MANUFACTURER_ID: return INA237_MANUFACTURER_ID;
+    case INA237_REG_DEVICE_ID:       return 0x2381;
+    default:                         return 0;
+    }
+}
+
+static fake_ina_t *to_chip(i2c_master_dev_handle_t d) { return static_cast<fake_ina_t *>(d); }
+
+esp_err_t bmu_i2c_add_device(i2c_master_bus_handle_t, uint8_t addr, i2c_master_dev_handle_t *dev)
+{
+    if (addr < 0x40 || addr >= 0x40 + NB_BAT) { *dev = NULL; return ESP_FAIL; }
+    *dev = &chip[addr - 0x40];
+    return ESP_OK;
+}
+esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t) { return ESP_OK; }
+esp_err_t i2c_master_transmit(i2c_master_dev_handle_t d, const uint8_t *tx, size_t, int)
+{
+    fake_ina_t *c = to_chip(d);
+    const uint16_t v = (uint16_t)((tx[1] << 8) | tx[2]);
+    if (tx[0] == INA237_REG_CONFIG) {
+        if (v & INA237_CONFIG_RST) chip_reset(c); else c->config = v;
+    } else if (tx[0] == INA237_REG_ADC_CONFIG) {
+        c->adc_config = v;
+    } else if (tx[0] == INA237_REG_SHUNT_CAL) {
+        c->shunt_cal = v & 0x7FFF;
+    }
+    return ESP_OK;
+}
+esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t d, const uint8_t *tx, size_t,
+                                      uint8_t *rx, size_t, int)
+{
+    const uint16_t v = chip_read(to_chip(d), tx[0]);
+    rx[0] = (uint8_t)(v >> 8);
+    rx[1] = (uint8_t)(v & 0xFF);
+    return ESP_OK;
+}
+
+/* ── Stubs des autres composants ───────────────────────────────────── */
+esp_err_t bmu_i2c_lock(void) { return ESP_OK; }
+void bmu_i2c_unlock(void) {}
+void bmu_i2c_record_success(void) {}
+void bmu_i2c_record_failure(void) {}
+esp_err_t bmu_i2c_bus_recover(void) { return ESP_OK; }
+void bmu_i2c_health_record_success(bmu_device_health_t *) {}
+void bmu_i2c_health_record_failure(bmu_device_health_t *) {}
+bool bmu_i2c_health_is_critical(const bmu_device_health_t *) { return false; }
+bool bmu_balancer_is_off(uint8_t) { return false; }
+#if CONFIG_BMU_RINT_ENABLED
+esp_err_t bmu_rint_on_disconnect(uint8_t, float, float) { return ESP_OK; }
+#endif
+
+static bool mosfet_on[NB_BAT];
+esp_err_t bmu_tca9535_switch_battery(bmu_tca9535_handle_t *, uint8_t ch, bool on) { mosfet_on[ch] = on; return ESP_OK; }
+esp_err_t bmu_tca9535_set_led(bmu_tca9535_handle_t *, uint8_t, bool, bool) { return ESP_OK; }
+esp_err_t bmu_tca9535_all_off(bmu_tca9535_handle_t *) { memset(mosfet_on, 0, sizeof(mosfet_on)); return ESP_OK; }
+
+int64_t esp_timer_get_time(void) { return 0; }
+
+/* ── Montage ───────────────────────────────────────────────────────── */
+static bmu_ina237_t ina[INA237_MAX_DEVICES];
+static bmu_tca9535_handle_t tca[1];
+static bmu_protection_ctx_t prot;
+
+static void boot(void)
+{
+    uint8_t nb = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_ina237_scan_init(NULL, INA237_SHUNT_RESISTANCE_UOHM,
+                                                   TEST_MAX_CURRENT_A, ina, &nb));
+    TEST_ASSERT_EQUAL(NB_BAT, nb);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_init(&prot, ina, nb, tca, 1));
+}
+
+void setUp(void)
+{
+    memset(mosfet_on, 0, sizeof(mosfet_on));
+    for (int i = 0; i < NB_BAT; i++) {
+        chip_reset(&chip[i]);
+        chip[i].current_a = 0.0;
+        chip[i].bus_v = 27.0;
+    }
+}
+void tearDown(void) {}
+
+static bmu_battery_state_t cycle(void)
+{
+    bmu_protection_check_battery_ex(&prot, 0, 27000.0f);
+    return bmu_protection_get_state(&prot, 0);
+}
+
+/* Connecte la batterie 0 à vide puis applique un courant. */
+static bmu_battery_state_t connect_then(double amps)
+{
+    boot();
+    cycle();
+    TEST_ASSERT_TRUE_MESSAGE(mosfet_on[0], "la batterie doit se connecter à vide");
+    TEST_ASSERT_EQUAL(BMU_STATE_CONNECTED, cycle());
+    chip[0].current_a = amps;
+    return cycle();
+}
+
+static const double LIMIT_A = BMU_MAX_CURRENT_MA / 1000.0;
+static const double ERROR_A = (BMU_OVERCURRENT_FACTOR / 1000.0) * (BMU_MAX_CURRENT_MA / 1000.0);
+
+static void expect(double amps, bmu_battery_state_t state, bool on)
+{
+    TEST_ASSERT_EQUAL(state, connect_then(amps));
+    TEST_ASSERT_EQUAL(on, mosfet_on[0]);
+}
+
+void test_just_below_limit_stays_connected(void)
+{
+    expect(LIMIT_A - 0.1, BMU_STATE_CONNECTED, true);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, (float)(LIMIT_A - 0.1), bmu_protection_get_current(&prot, 0));
+}
+void test_just_above_limit_disconnects(void)     { expect(LIMIT_A + 0.1, BMU_STATE_DISCONNECTED, false); }
+void test_just_above_limit_negative(void)        { expect(-LIMIT_A - 0.1, BMU_STATE_DISCONNECTED, false); }
+void test_just_below_error_disconnects_only(void){ expect(ERROR_A - 0.1, BMU_STATE_DISCONNECTED, false); }
+void test_above_error_threshold(void)            { expect(ERROR_A + 0.1, BMU_STATE_ERROR, false); }
+void test_above_error_threshold_negative(void)   { expect(-ERROR_A - 0.1, BMU_STATE_ERROR, false); }
+void test_saturated_positive_is_overcurrent(void){ expect(45.0, BMU_STATE_ERROR, false); }
+void test_saturated_negative_is_overcurrent(void){ expect(-45.0, BMU_STATE_ERROR, false); }
+void test_short_circuit_range_not_discarded(void){ expect(200.0, BMU_STATE_ERROR, false); }
+
+/* SHUNT_CAL vaut 0x1000 au reset : la reprise « déjà configuré » ne doit pas
+ * sauter l'écriture de CONFIG/ADC_CONFIG sur une puce vierge. */
+void test_init_from_power_on_reset(void)
+{
+    boot();
+    TEST_ASSERT_EQUAL_HEX16(INA237_ADC_CONFIG_BMU, chip[0].adc_config);
+    chip[0].current_a = 5.0;
+    float i = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_ina237_read_current(&ina[0], &i));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 5.0f, i);
+}
+
+/* Reboot logiciel après mise à jour : puces encore réglées à l'ancienne échelle. */
+void test_init_over_previous_10a_calibration(void)
+{
+    for (int k = 0; k < NB_BAT; k++) {
+        chip[k].shunt_cal = 500;
+        chip[k].adc_config = INA237_ADC_CONFIG_BMU;
+    }
+    expect(LIMIT_A + 0.1, BMU_STATE_DISCONNECTED, false);
+}
+
+int main(void)
+{
+    UNITY_BEGIN();
+    RUN_TEST(test_just_below_limit_stays_connected);
+    RUN_TEST(test_just_above_limit_disconnects);
+    RUN_TEST(test_just_above_limit_negative);
+    RUN_TEST(test_just_below_error_disconnects_only);
+    RUN_TEST(test_above_error_threshold);
+    RUN_TEST(test_above_error_threshold_negative);
+    RUN_TEST(test_saturated_positive_is_overcurrent);
+    RUN_TEST(test_saturated_negative_is_overcurrent);
+    RUN_TEST(test_short_circuit_range_not_discarded);
+    RUN_TEST(test_init_from_power_on_reset);
+    RUN_TEST(test_init_over_previous_10a_calibration);
+    return UNITY_END();
+}
