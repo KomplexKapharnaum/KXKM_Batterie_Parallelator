@@ -166,12 +166,17 @@ static int tx_attempts[NB_TCA_ADDR];
 static int open_order[64], nb_opened;  /* voies dans l'ordre d'ouverture */
 static int first_open_delay, last_open_delay;
 static int led_while_closed;           /* écritures LED avec une voie fermée */
+static char events[1024];              /* O ouverture, L LED, R lecture courant */
+static int nb_events;
+static int open_tx[NB_TCA_ADDR];       /* transactions qui ouvrent, par carte */
+static void note_event(char e) { if (nb_events < (int)sizeof(events) - 1) events[nb_events++] = e; events[nb_events] = 0; }
 static void after_outputs_change(int b, uint8_t before);
 static esp_err_t tca_write(int b, const uint8_t *tx, size_t len)
 {
     tx_attempts[b]++;
     fake_us += write_cost_us;
     if (tx[0] == TCA9535_REG_OUTPUT_PORT1) {
+        note_event('L');
         for (int k = 0; k < NB_TCA_ADDR; k++) {
             if (driven_high(&expanders[k])) { led_while_closed++; break; }
         }
@@ -217,6 +222,7 @@ esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t d, const uint8_t *
     }
     if (!chip_present[to_chip(d) - chip]) return ESP_FAIL;
     fake_ina_t *c = to_chip(d);
+    if (tx[0] == INA237_REG_CURRENT) note_event('R');
     if (c->read_errors > 0) { c->read_errors--; return c->read_error; }
     uint16_t v = chip_read(c, tx[0]);
     if (c->corrupt_reads > 0) { c->corrupt_reads--; v ^= 0x0001; }
@@ -379,6 +385,8 @@ static void after_outputs_change(int b, uint8_t before)
 {
     const uint8_t opened = before & (uint8_t)~driven_high(&expanders[b]);
     if (!opened) return;
+    note_event('O');
+    open_tx[b]++;
     for (int ch = 0; ch < 4; ch++) {
         if ((opened >> (3 - ch)) & 1) {
             if (nb_opened == 0) first_open_delay = delay_calls;
@@ -425,6 +433,9 @@ void setUp(void)
     fleet_load_a = 0.0;
     write_cost_us = nb_opened = led_while_closed = 0;
     memset(tx_attempts, 0, sizeof(tx_attempts));
+    memset(open_tx, 0, sizeof(open_tx));
+    nb_events = 0;
+    events[0] = 0;
     nvs_reset();
     i2c_mutex->held = false;
     double_takes = bus_resets = unlocked_resets = 0;

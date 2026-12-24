@@ -317,7 +317,9 @@ void test_l8_operator_off_is_never_reclosed(void)
     later();
     ticks(5);
     expect_channel(0, BMU_STATE_DISCONNECTED, false);
-    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 0, true));
+    /* bus ouvert : la voie se ferme au cycle, pas dans l'appel */
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FINISHED, bmu_protection_web_switch(&prot, 0, true));
+    tick();
     TEST_ASSERT_TRUE(mosfet_on(0));
 }
 
@@ -1308,25 +1310,27 @@ void test_p_circulating_current_is_not_a_fleet_overload(void)
  * 20,48 A : il faut deux voies pour dépasser la capacité avec une seule. */
 static void overload_glitch_ends(void)
 {
-    chip[0].current_a = 0.0;
+    chip[0].current_a = 9.0;
     preempt_hook = NULL;
 }
 
+/* Quatre voies à 9 A, l'une lue une fois à 20,4 A : surcharge que la relecture
+ * ne confirme pas. */
 static void unconfirmed_overload(void)
 {
+    for (int i = 0; i < NB_BAT; i++) chip[i].current_a = 9.0;
     chip[0].current_a = 20.4;
     preempt_hook = overload_glitch_ends;
     tick();
-    TEST_ASSERT_FALSE_MESSAGE(mosfet_on(0) || mosfet_on(1), "surcharge non détectée");
+    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_FALSE_MESSAGE(mosfet_on(i), "surcharge non détectée");
 }
 
 void test_p_isolated_overload_reading_does_not_latch(void)
 {
-    pair();
-    boot_connected();
+    boot_all_closed();
     unconfirmed_overload();
     TEST_ASSERT_FALSE(bmu_protection_fleet_overload(&prot));
-    TEST_ASSERT_FALSE(prot.error_latched[0] || prot.error_latched[1]);
+    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_FALSE(prot.error_latched[i]);
 }
 
 /* ── Seconde relecture ────────────────────────────────────────────── */
@@ -1366,6 +1370,52 @@ void test_s_manual_on_on_an_empty_bus_waits_too(void)
     all_cut_with_spread_dates();
     TEST_ASSERT_EQUAL(ESP_ERR_NOT_FINISHED, bmu_protection_web_switch(&prot, 0, true));
     TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+/* Bus vide, autres voies prêtes et plus nombreuses : ni le ON manuel ni la
+ * refermeture R_int ne ferment leur voie seule. */
+static void empty_bus_with_two_ready_channels(void)
+{
+    setUp();
+    chip[3].bus_v = 0.0;
+    boot();
+    ticks(3);
+    wire_queues();
+    for (int i = 0; i < 3; i++) TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, i, false));
+    later();
+    chip[1].bus_v = chip[2].bus_v = 28.0;
+    tick();
+    prot.operator_off[1] = prot.operator_off[2] = false; /* prêtes au prochain cycle */
+}
+
+static void expect_group_closed_without_channel0(uint32_t ticket)
+{
+    tick();
+    TEST_ASSERT_FALSE_MESSAGE(mosfet_on(0), "voie fermée seule");
+    TEST_ASSERT_TRUE(mosfet_on(1) && mosfet_on(2));
+    esp_err_t result = ESP_OK;
+    TEST_ASSERT_TRUE(bmu_protection_get_result(&prot, ticket, &result));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, result);
+}
+
+void test_t_manual_on_lets_the_group_close(void)
+{
+    empty_bus_with_two_ready_channels();
+    uint32_t ticket = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_post(&prot, CMD_WEB_SWITCH, 0, true, &ticket));
+    expect_group_closed_without_channel0(ticket);
+    TEST_ASSERT_FALSE(prot.operator_off[0]);
+}
+
+void test_t_rint_close_lets_the_group_close(void)
+{
+    empty_bus_with_two_ready_channels();
+    prot.operator_off[0] = false;
+    prot.rint_open[0] = true;
+    prot.rint_open_ms[0] = fake_us / 1000;
+    uint32_t ticket = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_post(&prot, CMD_RINT_CLOSE, 0, true, &ticket));
+    expect_group_closed_without_channel0(ticket);
 }
 
 /* R_int : les autres voies tombent pendant la mesure. */
@@ -1417,9 +1467,14 @@ void test_s_overload_opens_every_board_before_any_led(void)
     run_cycles(2);
     expect_on_mask(0xFF);
     for (int i = 0; i < NB_CHIP; i++) chip[i].current_a = LIMIT_A + 1.0;
-    led_while_closed = 0;
+    led_while_closed = nb_events = 0;
+    memset(open_tx, 0, sizeof(open_tx));
     run_cycles(1);
     TEST_ASSERT_TRUE(bmu_protection_fleet_overload(&prot));
+    TEST_ASSERT_EQUAL_MESSAGE(1, open_tx[0], "carte 1 ouverte voie par voie");
+    TEST_ASSERT_EQUAL_MESSAGE(1, open_tx[1], "carte 2 ouverte voie par voie");
+    /* relecture de confirmation aussitôt après les coupures, avant les LED */
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(events, "OORRRRRRRR"), events);
     expect_on_mask(0x00);
     TEST_ASSERT_EQUAL_MESSAGE(0, led_while_closed, "LED écrite avant la dernière ouverture");
 }
@@ -1428,10 +1483,11 @@ void test_s_no_wait_between_two_cuts(void)
 {
     boot_all_closed();
     for (int i = 0; i < NB_BAT; i++) chip[i].bus_v = 23.0;
-    nb_opened = 0;
+    nb_opened = nb_events = 0;
     tick();
     TEST_ASSERT_EQUAL(NB_BAT, nb_opened);
     TEST_ASSERT_EQUAL_MESSAGE(first_open_delay, last_open_delay, "attente entre deux coupures");
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(events, "OOOO"), "LED ou lecture entre deux OFF");
 }
 
 void test_s_hard_faults_are_cut_first(void)
@@ -1452,8 +1508,11 @@ void test_s_cuts_leaving_too_few_channels_are_a_fleet_overload(void)
     for (int i = 0; i < 3; i++) chip[i].current_a = LIMIT_A + 0.5;
     chip[3].current_a = 7.5;
     tick();
-    TEST_ASSERT_TRUE(bmu_protection_fleet_overload(&prot));
-    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_FALSE(prot.error_latched[i]);
+    TEST_ASSERT_FALSE(bmu_protection_fleet_overload(&prot));
+    for (int i = 0; i < NB_BAT; i++) {
+        TEST_ASSERT_FALSE(mosfet_on(i));
+        TEST_ASSERT_FALSE(prot.error_latched[i]);
+    }
 }
 
 /* 4. Surcharge non confirmée. */
@@ -1482,12 +1541,11 @@ void test_s_unconfirmed_overload_still_judges_each_channel(void)
 static void two_unconfirmed_overloads(long long gap_ms)
 {
     setUp();
-    pair();
-    boot_connected();
+    boot_all_closed();
     unconfirmed_overload();
     fake_us += gap_ms * 1000LL;
     ticks(2);
-    TEST_ASSERT_TRUE(mosfet_on(0) && mosfet_on(1));
+    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_TRUE(mosfet_on(i));
     unconfirmed_overload();
 }
 
@@ -1501,19 +1559,20 @@ void test_s_second_unconfirmed_overload_within_a_minute_latches(void)
 
 void test_s_reclosure_after_an_overload_is_not_counted(void)
 {
-    pair();
-    boot_connected();
+    boot_all_closed();
     unconfirmed_overload();
     later();
     ticks(2);
-    TEST_ASSERT_TRUE(mosfet_on(0) && mosfet_on(1));
-    TEST_ASSERT_EQUAL(1, prot.nb_switch[0]);
+    for (int i = 0; i < NB_BAT; i++) {
+        TEST_ASSERT_TRUE(mosfet_on(i));
+        TEST_ASSERT_EQUAL(1, prot.nb_switch[i]);
+    }
     /* confirmée puis acquittée, avec un compteur au maximum */
     prot.nb_switch[0] = BMU_NB_SWITCH_MAX;
-    chip[0].current_a = chip[1].current_a = LIMIT_A + 0.5;
+    for (int i = 0; i < NB_BAT; i++) chip[i].current_a = LIMIT_A + 0.5;
     tick();
     TEST_ASSERT_TRUE(bmu_protection_fleet_overload(&prot));
-    chip[0].current_a = chip[1].current_a = 0.0;
+    for (int i = 0; i < NB_BAT; i++) chip[i].current_a = 0.0;
     later();
     tick();
     TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_ack_overload(&prot));
@@ -1603,6 +1662,138 @@ void test_s_initial_states_before_the_first_cycle(void)
     TEST_ASSERT_EQUAL(BMU_STATE_ERROR, bmu_protection_get_state(&prot, 0));
     TEST_ASSERT_EQUAL(BMU_STATE_LOCKED, bmu_protection_get_state(&prot, 1));
     TEST_ASSERT_EQUAL(BMU_STATE_DISCONNECTED, bmu_protection_get_state(&prot, 2));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_init(&prot, ina, NB_BAT, tca, 1));
+    for (int i = 0; i < NB_BAT; i++) {
+        TEST_ASSERT_FALSE(prot.closed[i]);
+        TEST_ASSERT_FALSE(prot.off_unconfirmed[i]);
+        TEST_ASSERT_TRUE(prot.cut_seen[i]);
+        TEST_ASSERT_EQUAL(fake_us / 1000, prot.cut_time_ms[i]);
+    }
+}
+
+/* ── Relecture finale ─────────────────────────────────────────────── */
+
+/* Fin de décharge : les voies restantes ne suffisent pas, le parc si. */
+static void one_channel_drops(void)
+{
+    chip[0].bus_v = 23.0;
+    tick();
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_FALSE(mosfet_on(1));
+    chip[0].bus_v = 27.0;
+}
+
+void test_t_end_of_discharge_opens_without_latching(void)
+{
+    pair();
+    boot_connected();
+    chip[0].current_a = chip[1].current_a = 6.0;
+    tick();
+    one_channel_drops();
+    TEST_ASSERT_FALSE(bmu_protection_fleet_overload(&prot));
+    TEST_ASSERT_FALSE(prot.error_latched[0] || prot.error_latched[1]);
+    later();
+    ticks(2);
+    TEST_ASSERT_TRUE(mosfet_on(0) && mosfet_on(1));
+    /* la voie coupée par sa règle compte sa refermeture, l'autre non */
+    TEST_ASSERT_EQUAL(2, prot.nb_switch[0]);
+    TEST_ASSERT_EQUAL(1, prot.nb_switch[1]);
+    one_channel_drops();
+    TEST_ASSERT_TRUE_MESSAGE(bmu_protection_fleet_overload(&prot), "seconde en moins de 60 s");
+}
+
+void test_t_ack_forgets_the_previous_suspicion(void)
+{
+    boot_all_closed();
+    unconfirmed_overload();
+    later();
+    ticks(2);
+    for (int i = 0; i < NB_BAT; i++) chip[i].current_a = LIMIT_A + 0.5;
+    tick();
+    TEST_ASSERT_TRUE(bmu_protection_fleet_overload(&prot));
+    for (int i = 0; i < NB_BAT; i++) chip[i].current_a = 0.0;
+    later();
+    tick();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_ack_overload(&prot));
+    ticks(2);
+    unconfirmed_overload(); /* moins de 60 s après la première */
+    TEST_ASSERT_FALSE(bmu_protection_fleet_overload(&prot));
+}
+
+void test_t_most_loaded_channel_is_published(void)
+{
+    boot_all_closed();
+    wire_queues();
+    bmu_snapshot_t snap;
+    tick();
+    TEST_ASSERT_TRUE(xQueueReceive(q_disp, &snap, 0));
+    TEST_ASSERT_EQUAL(-1, snap.overload_worst);
+    for (int i = 0; i < NB_BAT; i++) chip[i].current_a = LIMIT_A + 0.5;
+    chip[2].current_a = 13.0;
+    tick();
+    TEST_ASSERT_TRUE(xQueueReceive(q_disp, &snap, 0));
+    TEST_ASSERT_EQUAL(2, snap.overload_worst);
+}
+
+void test_t_failed_all_off_on_one_board_is_tracked_and_retried(void)
+{
+    const double v[NB_CHIP] = {27.0, 27.0, 27.0, 27.0, 27.0, 27.0, 27.0, 27.0};
+    eight(v);
+    run_cycles(2);
+    for (int i = 0; i < NB_CHIP; i++) chip[i].current_a = LIMIT_A + 1.0;
+    expanders[1].nack_writes = -1;
+    run_cycles(1);
+    expect_on_mask(0xF0);
+    for (int i = 0; i < NB_CHIP; i++) {
+        TEST_ASSERT_EQUAL(i >= NB_BAT, prot.off_unconfirmed[i]);
+        TEST_ASSERT_EQUAL(i >= NB_BAT, prot.closed[i]);
+    }
+    expanders[1].nack_writes = 0;
+    run_cycles(1);
+    expect_on_mask(0x00);
+    for (int i = 0; i < NB_CHIP; i++) TEST_ASSERT_FALSE(prot.off_unconfirmed[i]);
+}
+
+/* Fermeture jamais confirmée : voie écartée après trois échecs. */
+void test_t_channel_is_set_aside_after_three_unconfirmed_closures(void)
+{
+    alone();
+    boot();
+    wire_queues();
+    bmu_snapshot_t snap;
+    expander.lost_writes = 1000;
+    for (int k = 0; k < 3; k++) {
+        tick();
+        TEST_ASSERT_FALSE(mosfet_on(0));
+        later();
+    }
+    expander.lost_writes = 0;
+    ticks(3);
+    TEST_ASSERT_FALSE_MESSAGE(mosfet_on(0), "quatrième tentative");
+    TEST_ASSERT_TRUE(xQueueReceive(q_disp, &snap, 0));
+    TEST_ASSERT_TRUE(snap.battery[0].close_blocked);
+    TEST_ASSERT_FALSE(snap.battery[1].close_blocked);
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 0, true));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_reset_switch_count(&prot, 0));
+    ticks(2);
+    TEST_ASSERT_TRUE(mosfet_on(0));
+}
+
+/* Bus vide : une voie dont la mesure est encore hors plage mais dont le délai
+ * court est attendue aussi. */
+void test_t_empty_bus_waits_for_a_delayed_channel_still_out_of_range(void)
+{
+    all_cut_with_spread_dates();
+    chip[3].bus_v = 23.0;
+    /* les trois premières sont échues, la quatrième attend encore */
+    TEST_ASSERT_TRUE(prot.cut_time_ms[3] >= prot.cut_time_ms[2] + 2);
+    fake_us = (prot.cut_time_ms[2] + BMU_RECONNECT_DELAY_MS + 1) * 1000LL;
+    tick();
+    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_FALSE_MESSAGE(mosfet_on(i), "parti sans la voie 4");
+    chip[3].bus_v = 27.0;
+    later();
+    ticks(2);
+    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_TRUE(mosfet_on(i));
 }
 
 static void run_logic_tests(void)
@@ -1696,4 +1887,12 @@ static void run_logic_tests(void)
     RUN_TEST(test_s_removed_board_costs_one_attempt_per_channel);
     RUN_TEST(test_s_joiners_fit_in_one_window);
     RUN_TEST(test_s_initial_states_before_the_first_cycle);
+    RUN_TEST(test_t_manual_on_lets_the_group_close);
+    RUN_TEST(test_t_rint_close_lets_the_group_close);
+    RUN_TEST(test_t_end_of_discharge_opens_without_latching);
+    RUN_TEST(test_t_ack_forgets_the_previous_suspicion);
+    RUN_TEST(test_t_most_loaded_channel_is_published);
+    RUN_TEST(test_t_failed_all_off_on_one_board_is_tracked_and_retried);
+    RUN_TEST(test_t_channel_is_set_aside_after_three_unconfirmed_closures);
+    RUN_TEST(test_t_empty_bus_waits_for_a_delayed_channel_still_out_of_range);
 }

@@ -80,6 +80,7 @@ typedef struct {
     uint8_t  nb_batteries;
     bool     topology_ok;
     bool     fleet_overload; /**< Surcharge parc : tout est ouvert */
+    int8_t   overload_worst; /**< Voie la plus chargée à la surcharge, -1 */
     bool     store_ok;   /**< Faux : mémoire des verrous perdue, rien ne ferme */
 
     struct {
@@ -90,6 +91,7 @@ typedef struct {
         uint8_t             nb_switches;
         bool                balancer_active; /**< Neutre : équilibreur retiré */
         bool                off_unconfirmed; /**< Ouverture non confirmée */
+        bool                close_blocked;   /**< Fermetures jamais confirmées */
     } battery[BMU_MAX_BATTERIES];
 
     float fleet_max_mv;

@@ -53,6 +53,14 @@ typedef struct {
     bool                  was_on[BMU_MAX_BATTERIES];   /**< Commandée ON : sa coupure arme le délai */
     int64_t               off_log_ms[BMU_MAX_BATTERIES]; /**< Dernier journal d'OFF en échec */
     bool                  cut_done;       /**< Une voie a été coupée dans ce cycle */
+    int8_t                overload_worst; /**< Voie la plus chargée à la surcharge, -1 */
+    uint8_t               close_fail[BMU_MAX_BATTERIES]; /**< Fermetures non confirmées de suite */
+    uint32_t              failed_mask;    /**< Fermetures refusées dans ce cycle */
+    /* Commandes dont le résultat attend la décision de fin de cycle (bus ouvert) */
+    uint32_t              pending_mask;
+    uint32_t              pending_manual; /**< Parmi elles, les ON de l'opérateur */
+    uint32_t              pending_ticket[BMU_MAX_BATTERIES];
+    int8_t                deferred;       /**< Voie différée par la commande en cours */
     bool                  store_ok;       /**< Faux : verrous illisibles, rien ne se ferme */
     bool                  store_dirty;
     int64_t               store_retry_ms; /**< Pas de nouvel essai d'écriture avant */
@@ -86,6 +94,7 @@ typedef struct {
 #define BMU_IMBALANCE_CUT_MV       CONFIG_BMU_IMBALANCE_CUT_MV
 #define BMU_DOWNSTREAM_MOHM        CONFIG_BMU_DOWNSTREAM_RESISTANCE_MOHM
 #define BMU_OVERLOAD_REPEAT_MS     (CONFIG_BMU_OVERLOAD_REPEAT_S * 1000LL)
+#define BMU_CLOSE_FAIL_MAX         3     /**< Au-delà, voie écartée de la sélection */
 #define BMU_OFF_LOG_PERIOD_MS      10000 /**< Journal d'un OFF qui échoue toujours */
 #define BMU_RINT_OPEN_MAX_MS       20000 /**< Réservation R_int au plus */
 #define BMU_RINT_TRANSFER_RATIO    0.8f  /**< Part du seuil réversible après report */
