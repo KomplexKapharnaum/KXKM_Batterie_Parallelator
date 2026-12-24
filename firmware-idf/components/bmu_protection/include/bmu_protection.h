@@ -18,12 +18,14 @@ extern "C" {
 
 // Queue configuration for snapshot distribution
 typedef struct {
-    QueueHandle_t q_balancer;
     QueueHandle_t q_display;
     QueueHandle_t q_cloud;
     QueueHandle_t q_ble;
     QueueHandle_t q_cmd;
 } bmu_protection_queues_t;
+
+/** Résultats de commandes gardés pour les appelants. */
+#define BMU_CMD_RESULTS 16
 
 typedef struct {
     bmu_ina237_t         *ina_devices;
@@ -35,7 +37,33 @@ typedef struct {
     float                 battery_voltages[BMU_MAX_BATTERIES];
     float                 battery_currents[BMU_MAX_BATTERIES]; /**< Cached current (A) */
     int                   nb_switch[BMU_MAX_BATTERIES];
-    int64_t               reconnect_time_ms[BMU_MAX_BATTERIES];
+    int64_t               cut_time_ms[BMU_MAX_BATTERIES];   /**< Dernière coupure */
+    bool                  cut_seen[BMU_MAX_BATTERIES];
+    bool                  closed[BMU_MAX_BATTERIES];        /**< Sortie fermée ou peut-être fermée */
+    bool                  off_unconfirmed[BMU_MAX_BATTERIES];
+    bool                  meas_ok[BMU_MAX_BATTERIES];       /**< Dernière mesure lue et retenue */
+    bool                  error_latched[BMU_MAX_BATTERIES]; /**< Persistant */
+    bool                  locked[BMU_MAX_BATTERIES];        /**< Persistant */
+    bool                  operator_off[BMU_MAX_BATTERIES];  /**< Persistant */
+    bool                  rint_open[BMU_MAX_BATTERIES];     /**< Ouverte pour une mesure R_int */
+    bool                  fleet_overload; /**< Persistant : tout reste ouvert */
+    bool                  overload_seen;  /**< Une surcharge non confirmée a eu lieu */
+    int64_t               overload_ms;    /**< Date de la dernière non confirmée */
+    bool                  overload_reclose[BMU_MAX_BATTERIES]; /**< Refermeture non comptée */
+    bool                  was_on[BMU_MAX_BATTERIES];   /**< Commandée ON : sa coupure arme le délai */
+    int64_t               off_log_ms[BMU_MAX_BATTERIES]; /**< Dernier journal d'OFF en échec */
+    bool                  cut_done;       /**< Une voie a été coupée dans ce cycle */
+    bool                  store_ok;       /**< Faux : verrous illisibles, rien ne se ferme */
+    bool                  store_dirty;
+    int64_t               store_retry_ms; /**< Pas de nouvel essai d'écriture avant */
+    int64_t               connected_since_ms[BMU_MAX_BATTERIES];
+    int64_t               rint_open_ms[BMU_MAX_BATTERIES];
+    bool                  removal_confirmed[BMU_MAX_BATTERIES]; /**< Carte retirée déclarée */
+    uint32_t              next_ticket;
+    struct {
+        uint32_t          ticket;
+        esp_err_t         result;
+    } results[BMU_CMD_RESULTS];
     bmu_battery_state_t   battery_state[BMU_MAX_BATTERIES];
     uint8_t               imbalance_count[BMU_MAX_BATTERIES]; /**< Consecutive imbalance cycles */
     uint8_t               v_suspect_count[BMU_MAX_BATTERIES]; /**< Tensions suspectes consécutives */
@@ -52,6 +80,17 @@ typedef struct {
     uint32_t                task_period_ms;
     TaskHandle_t            task_handle;
 } bmu_protection_ctx_t;
+
+/** Durée connectée sans coupure qui remet le compteur de reconnexions à zéro. */
+#define BMU_SWITCH_COUNT_RESET_MS  (CONFIG_BMU_SWITCH_COUNT_RESET_S * 1000LL)
+#define BMU_IMBALANCE_CUT_MV       CONFIG_BMU_IMBALANCE_CUT_MV
+#define BMU_DOWNSTREAM_MOHM        CONFIG_BMU_DOWNSTREAM_RESISTANCE_MOHM
+#define BMU_OVERLOAD_REPEAT_MS     (CONFIG_BMU_OVERLOAD_REPEAT_S * 1000LL)
+#define BMU_OFF_LOG_PERIOD_MS      10000 /**< Journal d'un OFF qui échoue toujours */
+#define BMU_RINT_OPEN_MAX_MS       20000 /**< Réservation R_int au plus */
+#define BMU_RINT_TRANSFER_RATIO    0.8f  /**< Part du seuil réversible après report */
+#define BMU_STORE_RETRY_MS         10000 /**< Écart entre essais d'écriture en échec */
+#define BMU_CMD_TTL_MS             1000  /**< Échéance d'une commande postée */
 
 #define BMU_IMBALANCE_CONFIRM_CYCLES 3  /**< Cycles d'imbalance avant disconnect */
 /** Lectures consécutives avant de croire une tension suspecte : un parasite
@@ -94,28 +133,14 @@ void bmu_protection_set_channel_hold(bmu_protection_ctx_t *ctx, int battery_idx,
  *  mesures. Le compteur de reconnexions et le verrouillage sont conservés. */
 void bmu_protection_channel_changed(bmu_protection_ctx_t *ctx, int battery_idx);
 
-/** Vrai si un module hors protection (R_int) peut refermer la voie. */
+/** Fonction « fermeture autorisée » vue d'une reconnexion automatique. */
 bool bmu_protection_may_close(bmu_protection_ctx_t *ctx, int battery_idx);
 
 esp_err_t bmu_protection_init(bmu_protection_ctx_t *ctx,
                                bmu_ina237_t *ina, uint8_t nb_ina,
                                bmu_tca9535_handle_t *tca, uint8_t nb_tca);
 
-/**
- * @brief Compute fleet max voltage (CONNECTED batteries only), under mutex.
- * Call once per protection cycle, pass result to check_battery_ex.
- */
-float bmu_protection_compute_fleet_max(bmu_protection_ctx_t *ctx);
-
-/**
- * @brief Check battery with pre-computed fleet_max (avoids N recomputations).
- */
-esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int battery_idx,
-                                           float fleet_max_mv);
-
 esp_err_t bmu_protection_all_off(bmu_protection_ctx_t *ctx);
-
-esp_err_t bmu_protection_reset_switch_count(bmu_protection_ctx_t *ctx, int battery_idx);
 
 bmu_battery_state_t bmu_protection_get_state(bmu_protection_ctx_t *ctx, int battery_idx);
 
@@ -128,12 +153,6 @@ esp_err_t bmu_protection_get_switch_count(bmu_protection_ctx_t *ctx, int battery
                                           int *switch_count_out);
 
 /**
- * @brief Web-initiated switch command. Validates voltage precondition before switching.
- * Respects locked batteries — returns ESP_ERR_NOT_ALLOWED for locked batteries.
- */
-esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int battery_idx, bool on);
-
-/**
  * @brief Update topology counts after hotplug re-scan.
  * Resets state of new battery slots to DISCONNECTED.
  * Must be called with valid nb_ina <= BMU_MAX_BATTERIES and nb_tca <= BMU_MAX_TCA.
@@ -141,6 +160,52 @@ esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int battery_idx, 
 esp_err_t bmu_protection_update_topology(bmu_protection_ctx_t *ctx,
                                           uint8_t new_nb_ina,
                                           uint8_t new_nb_tca);
+
+/*
+ * La tâche de protection décide seule d'ouvrir ou de fermer un MOSFET. Les
+ * trois fonctions qui suivent s'exécutent dans cette tâche : les autres tâches
+ * (écran, BLE, R_int) passent par bmu_protection_request() ou _post().
+ */
+
+/** ON ou OFF demandé par l'opérateur. OFF persiste jusqu'à un ON accepté. */
+esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int battery_idx, bool on);
+
+/** Remise à zéro du compteur et levée de LOCKED (cause disparue). N'acquitte
+ *  jamais un ERROR. */
+esp_err_t bmu_protection_reset_switch_count(bmu_protection_ctx_t *ctx, int battery_idx);
+
+/** Acquittement d'un ERROR, à l'écran seulement ; refusé si la cause est là. */
+esp_err_t bmu_protection_ack_error(bmu_protection_ctx_t *ctx, int battery_idx);
+
+/** Lève tous les LOCKED dont la cause a disparu (ESP_ERR_INVALID_STATE s'il
+ *  en reste). Les ERROR ne sont pas concernés. */
+esp_err_t bmu_protection_unlock_all(bmu_protection_ctx_t *ctx);
+
+/** La carte de la voie désignée a été retirée : ses voies ne sont plus tenues
+ *  pour passantes. Refusé si son TCA9535 ou un de ses INA237 répond. */
+esp_err_t bmu_protection_confirm_board_removed(bmu_protection_ctx_t *ctx, int battery_idx);
+
+/** Repart d'une mémoire des verrous saine quand elle est illisible ou perdue. */
+esp_err_t bmu_protection_reset_store(bmu_protection_ctx_t *ctx);
+
+/** Acquittement de la surcharge parc, à l'écran seulement. */
+esp_err_t bmu_protection_ack_overload(bmu_protection_ctx_t *ctx);
+bool bmu_protection_fleet_overload(const bmu_protection_ctx_t *ctx);
+
+/** Poste une commande ; *ticket (facultatif) sert à lire son résultat. */
+esp_err_t bmu_protection_post(bmu_protection_ctx_t *ctx, bmu_cmd_type_t type,
+                              uint8_t battery_idx, bool on, uint32_t *ticket);
+
+/** Vrai quand la commande a été exécutée ; son résultat est dans *out. */
+bool bmu_protection_get_result(bmu_protection_ctx_t *ctx, uint32_t ticket, esp_err_t *out);
+
+/** Poste une commande et attend son résultat (ESP_ERR_TIMEOUT sinon ; la
+ *  commande reste en file). Jamais depuis la tâche de protection. */
+esp_err_t bmu_protection_request(bmu_protection_ctx_t *ctx, bmu_cmd_type_t type,
+                                 uint8_t battery_idx, bool on, uint32_t timeout_ms);
+
+/** Un cycle complet : commandes, évaluation de chaque voie, publication. */
+void bmu_protection_run_cycle(bmu_protection_ctx_t *ctx);
 
 // ── RTOS queue / task API (Phase 2) ──
 

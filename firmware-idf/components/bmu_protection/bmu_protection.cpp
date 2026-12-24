@@ -1,7 +1,6 @@
 #include "bmu_protection.h"
-#include "bmu_balancer.h"
 #include "bmu_i2c.h"
-#include "bmu_rint.h"
+#include "bmu_protection_store.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_task_wdt.h"
@@ -21,6 +20,20 @@ static_assert((long long)BMU_OVERCURRENT_FACTOR * BMU_MAX_CURRENT_MA
 /* Milliseconds since boot */
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 
+/* Ajoute les verrous mémorisés à ceux déjà posés. */
+static void apply_stored(bmu_protection_ctx_t *ctx, const bmu_persist_t *stored)
+{
+    if (stored->fleet_overload) ctx->fleet_overload = true;
+    for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
+        if (stored->flags[i] & BMU_PERSIST_ERROR) ctx->error_latched[i] = true;
+        if (stored->flags[i] & BMU_PERSIST_OFF) ctx->operator_off[i] = true;
+        if (stored->flags[i] & BMU_PERSIST_LOCKED) {
+            ctx->locked[i] = true;
+            if (stored->nb_switch[i] > ctx->nb_switch[i]) ctx->nb_switch[i] = stored->nb_switch[i];
+        }
+    }
+}
+
 esp_err_t bmu_protection_init(bmu_protection_ctx_t *ctx,
                                bmu_ina237_t *ina, uint8_t nb_ina,
                                bmu_tca9535_handle_t *tca, uint8_t nb_tca)
@@ -33,9 +46,26 @@ esp_err_t bmu_protection_init(bmu_protection_ctx_t *ctx,
     ctx->state_mutex = xSemaphoreCreateMutex();
     configASSERT(ctx->state_mutex != NULL);
 
+    /* Verrous relus avant toute fermeture */
+    bmu_persist_t stored;
+    const esp_err_t load = bmu_protection_store_load(&stored);
+    ctx->store_ok = (load == ESP_OK);
+    if (!ctx->store_ok) {
+        ESP_LOGE(TAG, "Verrous illisibles (%s) : aucune fermeture", esp_err_to_name(load));
+        memset(&stored, 0, sizeof(stored));
+    }
+
+    apply_stored(ctx, &stored);
+
     /* All batteries start DISCONNECTED, health at max */
     for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
-        ctx->battery_state[i] = BMU_STATE_DISCONNECTED;
+        ctx->battery_state[i] = ctx->error_latched[i] ? BMU_STATE_ERROR
+                                : ctx->locked[i]      ? BMU_STATE_LOCKED
+                                                      : BMU_STATE_DISCONNECTED;
+        /* Un redémarrage a pu suivre une coupure non encore mémorisée : le
+         * délai de reconnexion court depuis maintenant sur toutes les voies. */
+        ctx->cut_seen[i] = true;
+        ctx->cut_time_ms[i] = now_ms();
         ctx->ina_health[i].score = BMU_HEALTH_SCORE_INIT;
         ctx->ina_health[i].consec_fails = 0;
     }
@@ -134,7 +164,7 @@ static bool may_switch_on(const bmu_protection_ctx_t *ctx, int idx)
     return bmu_protection_channel_present(ctx, idx) && !ctx->channel_hold[idx];
 }
 
-/* ── Helper: commande OFF sans temporisation, à répéter sans crainte ──
+/* ── Commande OFF sans temporisation, à répéter sans crainte ────────
  * Le pilote TCA9535 ne réécrit pas une sortie déjà confirmée à OFF : tant que
  * l'écriture a réussi, l'appel ne coûte aucune transaction I2C. */
 static esp_err_t force_off(bmu_protection_ctx_t *ctx, int idx)
@@ -143,96 +173,324 @@ static esp_err_t force_off(bmu_protection_ctx_t *ctx, int idx)
         return ESP_ERR_INVALID_ARG;
     }
 
+    if (tca_present(&ctx->tca_devices[idx / 4])) ctx->removal_confirmed[idx] = false;
+
     esp_err_t ret = bmu_tca9535_switch_battery(&ctx->tca_devices[idx / 4], idx % 4, false);
     if (ret != ESP_OK) {
         ctx->off_fail_count[idx]++;
-        ESP_LOGE(TAG, "BAT[%d] OFF non confirmé (%s), échec n°%lu — nouvel essai au prochain cycle",
-                 idx + 1, esp_err_to_name(ret), (unsigned long)ctx->off_fail_count[idx]);
+        /* Peut-être passante, sauf carte déclarée retirée */
+        ctx->off_unconfirmed[idx] = !ctx->removal_confirmed[idx];
+        if (!ctx->removal_confirmed[idx]) ctx->closed[idx] = true;
+        if (ctx->off_log_ms[idx] == 0 || now_ms() - ctx->off_log_ms[idx] >= BMU_OFF_LOG_PERIOD_MS) {
+            ctx->off_log_ms[idx] = now_ms() > 0 ? now_ms() : 1;
+            ESP_LOGE(TAG, "BAT[%d] OFF non confirmé (%s), %lu échecs — nouvel essai à chaque cycle",
+                     idx + 1, esp_err_to_name(ret), (unsigned long)ctx->off_fail_count[idx]);
+        }
+        return ret;
     }
-    return ret;
+    ctx->off_log_ms[idx] = 0;
+    ctx->off_unconfirmed[idx] = false;
+    ctx->closed[idx] = false;
+    /* Seule la coupure d'une voie réellement commandée arme le délai : un échec
+     * sur une voie restée ouverte ne le réarme pas. */
+    if (ctx->was_on[idx]) {
+        ctx->was_on[idx] = false;
+        ctx->cut_done = true;
+        ctx->cut_seen[idx] = true;
+        ctx->cut_time_ms[idx] = now_ms(); /* le délai de reconnexion part d'ici */
+    }
+    return ESP_OK;
 }
 
-/* LED rouge d'une voie coupée ; sans effet si le TCA9535 n'est plus là. */
-static void led_red(bmu_protection_ctx_t *ctx, int idx)
+/* LED d'une voie ; sans effet si le TCA9535 n'est plus là. */
+static void led(bmu_protection_ctx_t *ctx, int idx, bool red, bool green)
 {
     if (idx / 4 < ctx->nb_tca && tca_present(&ctx->tca_devices[idx / 4])) {
-        bmu_tca9535_set_led(&ctx->tca_devices[idx / 4], idx % 4, true, false);
+        bmu_tca9535_set_led(&ctx->tca_devices[idx / 4], idx % 4, red, green);
     }
 }
 
-static bool is_off_state(bmu_battery_state_t st)
+static bool is_connected_state(bmu_battery_state_t st)
 {
-    return st == BMU_STATE_DISCONNECTED || st == BMU_STATE_ERROR || st == BMU_STATE_LOCKED;
+    return st == BMU_STATE_CONNECTED || st == BMU_STATE_RECONNECTING;
 }
 
-/* ── Helper: switch battery ON/OFF via TCA ─────────────────────────── */
-static esp_err_t switch_battery(bmu_protection_ctx_t *ctx, int idx, bool on)
+/* Un verrou l'emporte sur l'état demandé. */
+static bmu_battery_state_t latched_or(const bmu_protection_ctx_t *ctx, int idx,
+                                      bmu_battery_state_t st)
 {
-    if (idx < 0 || idx >= ctx->nb_ina) return ESP_ERR_INVALID_ARG;
-    int tca_idx = idx / 4;
-    int channel = idx % 4;
-    if (tca_idx >= ctx->nb_tca) return ESP_ERR_INVALID_ARG;
-    if (on && !may_switch_on(ctx, idx)) return ESP_ERR_INVALID_STATE;
+    if (ctx->error_latched[idx]) return BMU_STATE_ERROR;
+    if (ctx->locked[idx]) return BMU_STATE_LOCKED;
+    return st;
+}
 
-    esp_err_t ret = on ? bmu_tca9535_switch_battery(&ctx->tca_devices[tca_idx], channel, true)
-                       : force_off(ctx, idx);
-    if (ret != ESP_OK) return ret;
+/* Connectée pour de bon : état, sortie fermée et aucun verrou. */
+static bool is_live(const bmu_protection_ctx_t *ctx, int idx, bmu_battery_state_t st)
+{
+    return is_connected_state(st) && ctx->closed[idx] &&
+           !ctx->error_latched[idx] && !ctx->locked[idx];
+}
 
-    /* LED: green=ON/connected, red=OFF/fault */
-    ret = bmu_tca9535_set_led(&ctx->tca_devices[tca_idx], channel, !on, on);
+/* L'état suit la sortie : écrit même si le mutex n'est pas obtenu. */
+static void set_state(bmu_protection_ctx_t *ctx, int idx, bmu_battery_state_t st)
+{
+    const bool taken = xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE;
+    ctx->battery_state[idx] = latched_or(ctx, idx, st);
+    if (taken) xSemaphoreGive(ctx->state_mutex);
+}
 
-    if (on) {
-        vTaskDelay(pdMS_TO_TICKS(10));  /* MOSFET dead-time (IRF4905 ~50ns, 10ms = marge 200000×) */
+/* Écrit les verrous s'ils ont changé, une fois en fin de cycle : toujours après
+ * tous les ordres d'ouverture. Illisibles au démarrage, ils ne sont pas écrasés. */
+static void persist_flush(bmu_protection_ctx_t *ctx)
+{
+    if (!ctx->store_ok || !ctx->store_dirty || now_ms() < ctx->store_retry_ms) return;
+
+    bmu_persist_t p = {};
+    p.version = BMU_PERSIST_VERSION;
+    p.fleet_overload = ctx->fleet_overload;
+    for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
+        if (ctx->error_latched[i]) p.flags[i] |= BMU_PERSIST_ERROR;
+        if (ctx->operator_off[i])  p.flags[i] |= BMU_PERSIST_OFF;
+        if (ctx->locked[i]) {
+            p.flags[i] |= BMU_PERSIST_LOCKED;
+            p.nb_switch[i] = (uint8_t)(ctx->nb_switch[i] > 255 ? 255 : ctx->nb_switch[i]);
+        }
+    }
+    const esp_err_t ret = bmu_protection_store_save(&p);
+    if (ret == ESP_OK) {
+        ctx->store_dirty = false;
     } else {
-        vTaskDelay(pdMS_TO_TICKS(5));   /* Attente switch off */
+        ctx->store_retry_ms = now_ms() + BMU_STORE_RETRY_MS;
+        ESP_LOGE(TAG, "Verrous non écrits (%s) — nouvel essai", esp_err_to_name(ret));
     }
+}
 
-    ESP_LOGI(TAG, "Battery %d %s (TCA%d CH%d)", idx + 1, on ? "ON" : "OFF", tca_idx, channel);
-    return ret;
+/* Coupe la voie et la publie ouverte, ordre confirmé ou non. */
+static void cut(bmu_protection_ctx_t *ctx, int idx)
+{
+    force_off(ctx, idx);
+    led(ctx, idx, true, false);
+    set_state(ctx, idx, BMU_STATE_DISCONNECTED);
+}
+
+static void latch_error(bmu_protection_ctx_t *ctx, int idx)
+{
+    if (!ctx->error_latched[idx]) {
+        ctx->error_latched[idx] = true;
+        ctx->store_dirty = true;
+    }
+    ctx->rint_open[idx] = false;
+    force_off(ctx, idx);
+    set_state(ctx, idx, BMU_STATE_ERROR);
+}
+
+static void latch_locked(bmu_protection_ctx_t *ctx, int idx)
+{
+    ESP_LOGW(TAG, "BAT[%d] LOCKED (nb_switch=%d, max=%d)",
+             idx + 1, ctx->nb_switch[idx], BMU_NB_SWITCH_MAX);
+    ctx->locked[idx] = true;
+    ctx->store_dirty = true;
+    ctx->rint_open[idx] = false;
+    cut(ctx, idx);
 }
 
 /* ── Helper: is voltage within [min, max] range (mV) ──────────────── */
 static bool is_voltage_in_range(float voltage_mv)
 {
-    if (voltage_mv < BMU_MIN_VOLTAGE_MV || voltage_mv > BMU_MAX_VOLTAGE_MV) {
-        ESP_LOGD(TAG, "V out of range: %.0f mV (min=%d max=%d)",
-                 voltage_mv, BMU_MIN_VOLTAGE_MV, BMU_MAX_VOLTAGE_MV);
-        return false;
-    }
-    return true;
+    return voltage_mv >= BMU_MIN_VOLTAGE_MV && voltage_mv <= BMU_MAX_VOLTAGE_MV;
 }
 
 /* ── Helper: is |current| within max (mA→A conversion) ────────────── */
 static bool is_current_in_range(float current_a)
 {
-    const float max_a = BMU_MAX_CURRENT_MA / 1000.0f;
-    if (fabs(current_a) > max_a) {
-        ESP_LOGD(TAG, "I out of range: %.3f A (max=%.1f)", current_a, max_a);
-        return false;
-    }
-    return true;
+    return fabs(current_a) <= BMU_MAX_CURRENT_MA / 1000.0f;
 }
 
-/* ── Helper: voltage imbalance check against fleet max ─────────────── */
-static bool is_imbalance_ok(float voltage_mv, float fleet_max_mv)
+#define CLOSE_IGNORE_OPERATOR_OFF 0x01  /* ON demandé par l'opérateur */
+#define CLOSE_AFTER_RINT          0x02  /* refermeture après mesure R_int */
+
+/* ── Référence de tension ────────────────────────────────────────────
+ * Politique de fermeture, isolée du reste. Bus ouvert : le groupe le plus
+ * nombreux dans une fenêtre BMU_VOLTAGE_DIFF_MV. Bus alimenté : écart avec la
+ * tension de bus estimée, dans les deux sens. */
+
+/* Aucune voie fermée ou peut-être passante. */
+static bool bus_is_empty(const bmu_protection_ctx_t *ctx)
 {
-    const float diff_mv = fleet_max_mv - voltage_mv;
-    if (diff_mv > BMU_VOLTAGE_DIFF_MV) {
-        ESP_LOGD(TAG, "Imbalance: V=%.0f fleet_max=%.0f diff=%.0f > %d mV",
-                 voltage_mv, fleet_max_mv, diff_mv, BMU_VOLTAGE_DIFF_MV);
-        return false;
+    for (int j = 0; j < BMU_MAX_BATTERIES; j++) {
+        if (ctx->closed[j]) return false;
     }
     return true;
 }
 
-/* ── Compute fleet_max under mutex (call once per cycle) ──────────── */
-float bmu_protection_compute_fleet_max(bmu_protection_ctx_t *ctx)
+/* Moyenne de (tension mesurée - courant x résistance aval) sur les voies
+ * fermées et mesurées (A x mohm = mV). Le signe suppose une décharge positive :
+ * sens du courant à vérifier au banc. */
+static esp_err_t bus_estimate(const bmu_protection_ctx_t *ctx, float *bus_mv)
+{
+    int references = 0;
+    float sum_mv = 0;
+    for (int j = 0; j < BMU_MAX_BATTERIES; j++) {
+        if (!ctx->closed[j]) continue;
+        /* Carte perdue : peut-être passante, mais ne donne pas la tension */
+        if (!tca_present(&ctx->tca_devices[j / 4])) continue;
+        /* Voie passante non mesurée : bus inconnu */
+        if (!ctx->meas_ok[j] || ctx->battery_voltages[j] <= 0) return ESP_ERR_INVALID_STATE;
+        sum_mv += ctx->battery_voltages[j] - ctx->battery_currents[j] * BMU_DOWNSTREAM_MOHM;
+        references++;
+    }
+    if (references == 0) return ESP_ERR_INVALID_STATE;
+    *bus_mv = sum_mv / references;
+    return ESP_OK;
+}
+
+static esp_err_t reference_check(const bmu_protection_ctx_t *ctx, float v_mv)
+{
+    if (bus_is_empty(ctx)) return ESP_OK;
+    float bus_mv = 0;
+    const esp_err_t ret = bus_estimate(ctx, &bus_mv);
+    if (ret != ESP_OK) return ret;
+    return fabs(v_mv - bus_mv) > BMU_VOLTAGE_DIFF_MV ? ESP_ERR_INVALID_STATE : ESP_OK;
+}
+
+/* Parmi les candidates, la fenêtre qui en contient le plus. À égalité : la plus
+ * haute en tension sur bus ouvert, la plus proche du bus (bus_mv > 0) sinon. */
+static uint32_t largest_group(const bmu_protection_ctx_t *ctx, uint32_t candidates, float bus_mv)
+{
+    uint32_t best = 0;
+    int best_count = 0;
+    float best_score = 0;
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        if (!(candidates & (1u << i))) continue;
+        const float low_mv = ctx->battery_voltages[i];
+        uint32_t group = 0;
+        int count = 0;
+        float sum_mv = 0;
+        for (int j = 0; j < ctx->nb_ina; j++) {
+            const float v_mv = ctx->battery_voltages[j];
+            if ((candidates & (1u << j)) && v_mv >= low_mv && v_mv - low_mv <= BMU_VOLTAGE_DIFF_MV) {
+                group |= 1u << j;
+                count++;
+                sum_mv += v_mv;
+            }
+        }
+        const float score = bus_mv > 0 ? -fabs(sum_mv / count - bus_mv) : low_mv;
+        if (count > best_count || (count == best_count && score > best_score)) {
+            best = group;
+            best_count = count;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+/* ── Fermeture autorisée : seul juge de tous les chemins ──────────────
+ * Reconnexion automatique, ON manuel et refermeture après R_int.
+ * ESP_ERR_NOT_ALLOWED : verrou ; ESP_ERR_NOT_FINISHED : attendre (délai ou
+ * ouverture non confirmée) ; ESP_ERR_INVALID_STATE : conditions non remplies. */
+
+/* Toutes les conditions propres à la voie et au parc, hors tension de bus. */
+static esp_err_t channel_ready(const bmu_protection_ctx_t *ctx, int idx, unsigned opts)
+{
+    if (!ctx->store_ok) return ESP_ERR_INVALID_STATE;
+    if (ctx->fleet_overload || ctx->error_latched[idx] || ctx->locked[idx] ||
+        ctx->nb_switch[idx] > BMU_NB_SWITCH_MAX) {
+        return ESP_ERR_NOT_ALLOWED;
+    }
+    if (ctx->operator_off[idx] && !(opts & CLOSE_IGNORE_OPERATOR_OFF)) return ESP_ERR_INVALID_STATE;
+    if (ctx->rint_open[idx] && !(opts & CLOSE_AFTER_RINT)) return ESP_ERR_INVALID_STATE;
+    if (!may_switch_on(ctx, idx) || !bmu_protection_topology_ok(ctx)) return ESP_ERR_INVALID_STATE;
+    if (!ctx->meas_ok[idx]) return ESP_ERR_INVALID_STATE;
+
+    const float v_mv = ctx->battery_voltages[idx];
+    if (!is_voltage_in_range(v_mv) || !is_current_in_range(ctx->battery_currents[idx])) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!bmu_i2c_health_can_reconnect(&ctx->ina_health[idx])) return ESP_ERR_INVALID_STATE;
+    if (ctx->off_unconfirmed[idx]) return ESP_ERR_NOT_FINISHED;
+    if (ctx->cut_seen[idx] && now_ms() - ctx->cut_time_ms[idx] <= BMU_RECONNECT_DELAY_MS) {
+        return ESP_ERR_NOT_FINISHED;
+    }
+    return ESP_OK;
+}
+
+/* Bus ouvert : tant qu'une voie par ailleurs admissible attend son délai, rien
+ * ne se ferme, sinon la première échue porterait seule la charge. Attente
+ * bornée par le délai : sur un bus ouvert, rien ne le réarme. */
+static bool bus_waiting(const bmu_protection_ctx_t *ctx, int except)
+{
+    for (int j = 0; j < ctx->nb_ina; j++) {
+        if (j == except) continue;
+        /* Compteur au maximum : elle sera verrouillée, pas fermée */
+        if (ctx->nb_switch[j] >= BMU_NB_SWITCH_MAX && !ctx->overload_reclose[j]) continue;
+        if (channel_ready(ctx, j, 0) == ESP_ERR_NOT_FINISHED) return true;
+    }
+    return false;
+}
+
+static esp_err_t close_allowed(const bmu_protection_ctx_t *ctx, int idx, unsigned opts)
+{
+    const esp_err_t ret = channel_ready(ctx, idx, opts);
+    if (ret != ESP_OK) return ret;
+    if (bus_is_empty(ctx)) return bus_waiting(ctx, idx) ? ESP_ERR_NOT_FINISHED : ESP_OK;
+    return reference_check(ctx, ctx->battery_voltages[idx]);
+}
+
+/* Ferme des voies déjà autorisées : une écriture par carte, sans attente entre
+ * elles, pour qu'aucune ne porte seule le courant du bus. Rend le masque des
+ * voies fermées ; un ordre non confirmé est suivi d'un OFF. */
+static uint32_t close_group(bmu_protection_ctx_t *ctx, uint32_t group)
+{
+    uint32_t done = 0;
+    for (int t = 0; t < ctx->nb_tca; t++) {
+        const uint8_t channels = (group >> (4 * t)) & 0x0F;
+        if (channels == 0) continue;
+        for (int ch = 0; ch < 4; ch++) {
+            if (channels & (1u << ch)) {
+                ctx->closed[4 * t + ch] = true;
+                ctx->was_on[4 * t + ch] = true;
+            }
+        }
+        const esp_err_t ret = bmu_tca9535_close_channels(&ctx->tca_devices[t], channels);
+        if (ret == ESP_OK) {
+            done |= (uint32_t)channels << (4 * t);
+        } else {
+            ESP_LOGE(TAG, "Carte %d : ON non confirmé (%s) — voies recoupées", t, esp_err_to_name(ret));
+        }
+    }
+
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        if (!(group & (1u << i))) continue;
+        /* Maintien posé par le hotplug pendant l'ordre, ou écriture refusée */
+        if (!(done & (1u << i)) || !may_switch_on(ctx, i)) {
+            done &= ~(1u << i);
+            cut(ctx, i);
+            continue;
+        }
+        ctx->closed[i] = true;
+        ctx->off_unconfirmed[i] = false;
+        ctx->overload_reclose[i] = false;
+        ctx->connected_since_ms[i] = now_ms();
+        set_state(ctx, i, BMU_STATE_RECONNECTING);
+        led(ctx, i, false, true);
+        ESP_LOGI(TAG, "Battery %d ON (TCA%d CH%d)", i + 1, i / 4, i % 4);
+    }
+    if (done != 0) vTaskDelay(pdMS_TO_TICKS(10)); /* MOSFET dead-time */
+    return done;
+}
+
+static esp_err_t close_one(bmu_protection_ctx_t *ctx, int idx)
+{
+    return close_group(ctx, 1u << idx) != 0 ? ESP_OK : ESP_FAIL;
+}
+
+/* Plus haute tension connectée, référence du déséquilibre en service. */
+static float fleet_max_mv(bmu_protection_ctx_t *ctx)
 {
     float max_mv = 0;
     if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
         for (int i = 0; i < ctx->nb_ina; i++) {
-            bmu_battery_state_t st = ctx->battery_state[i];
-            if (st != BMU_STATE_CONNECTED && st != BMU_STATE_RECONNECTING) continue;
+            if (!is_connected_state(ctx->battery_state[i])) continue;
             if (ctx->battery_voltages[i] > max_mv) {
                 max_mv = ctx->battery_voltages[i];
             }
@@ -242,95 +500,100 @@ float bmu_protection_compute_fleet_max(bmu_protection_ctx_t *ctx)
     return max_mv;
 }
 
-/* ── Main state machine — called once per battery per loop ─────────── */
-esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, float fleet_max_mv)
-{
-    if (idx < 0 || idx >= ctx->nb_ina) return ESP_ERR_INVALID_ARG;
+/* Mesure d'une voie pendant un cycle. */
+typedef struct {
+    bool  decide;      /* mesure à juger */
+    bool  sampled;     /* courant lu à ce cycle */
+    bool  connected;
+    bool  jumped;      /* saut de tension confirmé */
+    float v_mv;
+    float i_a;
+} sample_t;
 
-    /* Voie déconnectée, en erreur ou verrouillée : l'ordre OFF est réaffirmé
-     * à chaque cycle, avant toute sortie anticipée. Une seule erreur I2C ne
-     * doit pas laisser la voie passante. */
-    if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-        bmu_battery_state_t cur = ctx->battery_state[idx];
-        xSemaphoreGive(ctx->state_mutex);
-        if (is_off_state(cur)) force_off(ctx, idx);
-        /* LOCKED : rien d'autre à faire, pas de re-log */
-        if (cur == BMU_STATE_LOCKED) return ESP_OK;
+static float overcurrent_a(void)
+{
+    return (BMU_OVERCURRENT_FACTOR / 1000.0f) * (BMU_MAX_CURRENT_MA / 1000.0f);
+}
+
+/* Courant de défaut DUR :
+ *  - sur-courant franc (|I| > facteur × max) ;
+ *  - registre de courant saturé (valeur réelle inconnue, plus grande) ;
+ *  - capteur calibré trop court pour le seuil d'erreur (fail-safe). */
+static bool hard_current(const bmu_protection_ctx_t *ctx, int idx, float i_a)
+{
+    const float saturation_a = ctx->ina_devices[idx].current_lsb * 32767.0f;
+    return fabs(i_a) > overcurrent_a() || fabs(i_a) >= saturation_a ||
+           saturation_a <= overcurrent_a();
+}
+
+static bool read_channel(bmu_protection_ctx_t *ctx, int idx, float *v_mv, float *i_a)
+{
+    return bmu_ina237_read_voltage_current(&ctx->ina_devices[idx], v_mv, i_a) == ESP_OK &&
+           !std::isnan(*v_mv) && !std::isnan(*i_a);
+}
+
+/* ── 1. Mesure d'une voie, quel que soit son état ────────────────────── */
+static void measure_channel(bmu_protection_ctx_t *ctx, int idx, sample_t *s)
+{
+    *s = {};
+    /* Lu sans mutex : la tâche de protection en est le propriétaire, et un
+     * mutex occupé ne doit pas faire passer une voie fermée pour ouverte. */
+    const bmu_battery_state_t prev_state = ctx->battery_state[idx];
+    bool connected = is_live(ctx, idx, prev_state);
+    /* État « connectée » resté alors que la voie est ouverte ou verrouillée */
+    if (!connected && is_connected_state(prev_state)) set_state(ctx, idx, BMU_STATE_DISCONNECTED);
+
+    if (ctx->rint_open[idx] && now_ms() - ctx->rint_open_ms[idx] > BMU_RINT_OPEN_MAX_MS) {
+        ctx->rint_open[idx] = false; /* appelant disparu */
     }
 
-    /* Voie sans capteur ou sans TCA9535, ou sondage hotplug raté : coupée,
-     * jamais reconnectée. */
-    if (!may_switch_on(ctx, idx)) {
-        force_off(ctx, idx);
-        led_red(ctx, idx);
+    /* Voie sans capteur ou sans TCA9535, maintien hotplug, ou topologie
+     * incomplète (audit C2) : coupée, jamais reconnectée. */
+    const bool usable = may_switch_on(ctx, idx);
+    const bool blocked = !usable || !bmu_protection_topology_ok(ctx);
+    if (blocked) connected = false;
+
+    /* Ouverte : l'ordre OFF est réaffirmé à chaque cycle, avant toute sortie
+     * anticipée, une seule fois. Une seule erreur I2C ne doit pas laisser la
+     * voie passante. */
+    if (!connected) force_off(ctx, idx);
+
+    if (blocked) {
+        ctx->rint_open[idx] = false;
+        if (!usable) led(ctx, idx, true, false);
+        set_state(ctx, idx, BMU_STATE_DISCONNECTED);
+    }
+
+    if (!ctx->ina_devices[idx].ready) {
+        ctx->meas_ok[idx] = false;
         if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-            ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
             ctx->battery_voltages[idx] = 0;
             ctx->battery_currents[idx] = 0;
             xSemaphoreGive(ctx->state_mutex);
         }
-        return ESP_OK;
-    }
-
-    /* Fail-safe topologie (audit C2) : si une carte est incomplète (Nb_TCA×4 ≠
-     * Nb_INA), l'installation n'est pas fiable → ne connecter aucune batterie et
-     * forcer OFF. La tâche ne doit jamais rallumer sur topologie invalide. */
-    if (!bmu_protection_topology_ok(ctx)) {
-        force_off(ctx, idx);
-        if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-            ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
-            xSemaphoreGive(ctx->state_mutex);
-        }
-        return ESP_OK;
+        return;
     }
 
     /* Read voltage (mV) and current (A) from INA237 */
     float v_mv = 0, i_a = 0;
-    esp_err_t ret = bmu_ina237_read_voltage_current(&ctx->ina_devices[idx], &v_mv, &i_a);
-    if (ret != ESP_OK || std::isnan(v_mv) || std::isnan(i_a)) {
+    if (!read_channel(ctx, idx, &v_mv, &i_a)) {
+        ctx->meas_ok[idx] = false;
         bmu_i2c_health_record_failure(&ctx->ina_health[idx]);
-
-        // If critical: force battery OFF
-        if (bmu_i2c_health_is_critical(&ctx->ina_health[idx])) {
-            /* Audit H2 : ne pas tenir state_mutex pendant switch_battery
-             * (I2C + vTaskDelay). On décide sous mutex, on commute hors mutex,
-             * puis on met l'état à jour sous mutex. */
-            bool do_off = false;
-            if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-                /* RECONNECTING : le MOSFET est déjà fermé */
-                if (ctx->battery_state[idx] == BMU_STATE_CONNECTED ||
-                    ctx->battery_state[idx] == BMU_STATE_RECONNECTING) {
-                    do_off = true;
-                }
-                ctx->battery_voltages[idx] = 0;
-                xSemaphoreGive(ctx->state_mutex);
-            }
-            if (do_off) {
-                ESP_LOGW(TAG, "BAT[%d] health critical (score=%d), forcing OFF",
-                         idx + 1, ctx->ina_health[idx].score);
-                switch_battery(ctx, idx, false);
-                if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-                    ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
-                    xSemaphoreGive(ctx->state_mutex);
-                }
-            }
-        } else {
-            ESP_LOGW(TAG, "BAT[%d] I2C read error (health=%d) — skip",
-                     idx + 1, ctx->ina_health[idx].score);
-            if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-                ctx->battery_voltages[idx] = 0;
-                xSemaphoreGive(ctx->state_mutex);
-            }
+        if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            ctx->battery_voltages[idx] = 0;
+            xSemaphoreGive(ctx->state_mutex);
         }
-        return ret;
+        if (bmu_i2c_health_is_critical(&ctx->ina_health[idx]) && connected) {
+            ESP_LOGW(TAG, "BAT[%d] health critical (score=%d), forcing OFF",
+                     idx + 1, ctx->ina_health[idx].score);
+            cut(ctx, idx);
+        } else {
+            ESP_LOGW(TAG, "BAT[%d] I2C read error (health=%d)",
+                     idx + 1, ctx->ina_health[idx].score);
+        }
+        return;
     }
-
     bmu_i2c_health_record_success(&ctx->ina_health[idx]);
-
-    const float overcurrent_a = (BMU_OVERCURRENT_FACTOR / 1000.0f) * (BMU_MAX_CURRENT_MA / 1000.0f);
-    const float saturation_a = ctx->ina_devices[idx].current_lsb * 32767.0f;
-    const bool current_fault = !is_current_in_range(i_a) || fabs(i_a) > overcurrent_a ||
-                               fabs(i_a) >= saturation_a || saturation_a <= overcurrent_a;
 
     /* Tension suspecte (> 35 V, ou saut de plus de 30 % par rapport à la
      * dernière valeur acceptée) : parasite tant qu'elle est isolée, défaut réel
@@ -357,187 +620,314 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
                  BMU_V_SUSPECT_CONFIRM_CYCLES);
     }
     const bool v_rejected = v_suspect && !v_confirmed;
-    if (v_rejected && !current_fault) {
-        return ESP_ERR_INVALID_RESPONSE;
-    }
+    ctx->meas_ok[idx] = !v_rejected;
     if (v_confirmed) ctx->v_suspect_count[idx] = 0;
 
-    /* Cache voltage and current (mutex-protected). Une tension non confirmée
-     * ne remplace pas la référence. */
+    /* Une tension non confirmée ne remplace pas la référence */
     if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
         if (!v_rejected) ctx->battery_voltages[idx] = v_mv;
         ctx->battery_currents[idx] = i_a;
         xSemaphoreGive(ctx->state_mutex);
-    }
-
-    /* Read shared state under mutex */
-    int local_nb_switch = 0;
-    int64_t local_reconnect_time = 0;
-    bmu_battery_state_t local_prev_state = BMU_STATE_DISCONNECTED;
-    if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        local_nb_switch = ctx->nb_switch[idx];
-        local_reconnect_time = ctx->reconnect_time_ms[idx];
-        local_prev_state = ctx->battery_state[idx];
-        xSemaphoreGive(ctx->state_mutex);
     } else {
-        ESP_LOGW(TAG, "BAT[%d] mutex timeout — skip", idx + 1);
-        return ESP_ERR_TIMEOUT;
+        ctx->meas_ok[idx] = false;
+        ESP_LOGW(TAG, "BAT[%d] mutex timeout", idx + 1);
     }
 
-    /* ── Determine state ──────────────────────────────────────────── */
-    bmu_battery_state_t state;
+    s->sampled = true;
+    s->connected = connected;
+    s->jumped = v_confirmed && v_jump;
+    s->v_mv = v_mv;
+    s->i_a = i_a;
+    s->decide = !v_rejected || !is_current_in_range(i_a) || hard_current(ctx, idx, i_a);
+}
 
-    /* Défaut DUR → ERROR (OFF immédiat, pas de boucle de reconnexion) :
-     *  - sur-tension (v_mv > MAX) : une source en sur-tension déversée sur le
-     *    bus parallèle est dangereuse ; l'ancien test `v_mv < 0` était mort et
-     *    laissait la sur-tension tomber en DISCONNECTED réversible (audit C1).
-     *  - sur-courant franc (|I| > facteur × max) ;
-     *  - registre de courant saturé (valeur réelle inconnue, plus grande) ;
-     *  - capteur calibré trop court pour le seuil d'erreur (fail-safe). */
-    if (v_mv > BMU_MAX_VOLTAGE_MV || fabs(i_a) > overcurrent_a ||
-        fabs(i_a) >= saturation_a || saturation_a <= overcurrent_a) {
-        state = BMU_STATE_ERROR;
+/* Coupure par les règles de voie attendue à ce cycle. */
+static bool will_cut(const bmu_protection_ctx_t *ctx, int idx, const sample_t *s, float max_mv)
+{
+    if (!s->decide) return false;
+    return !is_voltage_in_range(s->v_mv) || !is_current_in_range(s->i_a) ||
+           hard_current(ctx, idx, s->i_a) || s->jumped || ctx->nb_switch[idx] > BMU_NB_SWITCH_MAX ||
+           (max_mv - s->v_mv > BMU_IMBALANCE_CUT_MV &&
+            ctx->imbalance_count[idx] + 1 >= BMU_IMBALANCE_CONFIRM_CYCLES);
+}
+
+/* ── 2. Surcharge parc ───────────────────────────────────────────────
+ * Le courant net du bus (somme signée des voies fermées, au moins deux) dépasse
+ * ce que portent les voies fermées, ou ce que porteraient celles qui resteraient
+ * après les coupures par voie de ce cycle : ce n'est pas un défaut de batterie.
+ * Tout s'ouvre ; le verrou de parc est posé si la relecture confirme, ou à la
+ * seconde surcharge non confirmée en moins de BMU_OVERLOAD_REPEAT_MS. Un
+ * courant circulant entre voies relève des règles de voie. */
+typedef struct {
+    bool  opened;    /* tout a été ouvert */
+    bool  confirmed; /* verrou de parc posé */
+    float net_a;
+} overload_t;
+
+static overload_t check_fleet_overload(bmu_protection_ctx_t *ctx, const sample_t *samples,
+                                       float max_mv)
+{
+    overload_t result = {};
+    if (ctx->fleet_overload) return result;
+
+    const float limit_a = BMU_MAX_CURRENT_MA / 1000.0f;
+    uint32_t loaded = 0;
+    int count = 0, cuts = 0;
+    float sum_a = 0;
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        if (!ctx->closed[i] || !samples[i].sampled) continue;
+        loaded |= 1u << i;
+        count++;
+        sum_a += samples[i].i_a;
+        if (will_cut(ctx, i, &samples[i], max_mv)) cuts++;
     }
-    /* No voltage detected */
-    else if (v_mv < 1000) { /* < 1V in mV = 1000 */
-        state = BMU_STATE_DISCONNECTED;
+    if (count < 2) return result;
+    /* Seuil le plus bas des deux ; sans voie restante, rien n'est reporté */
+    const int carriers = (cuts > 0 && cuts < count) ? count - cuts : count;
+    if (fabs(sum_a) <= carriers * limit_a) return result;
+
+    /* Toutes les cartes d'abord, une écriture chacune : aucune voie ne reprend
+     * le courant des autres. Le suivi, les LED et les états suivent. */
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        if (ctx->closed[i]) ctx->overload_reclose[i] = true;
+        ctx->rint_open[i] = false;
     }
-    /* Permanent lock — too many reconnections (F08) */
-    else if (local_nb_switch > BMU_NB_SWITCH_MAX) {
-        ESP_LOGW(TAG, "BAT[%d] LOCKED (nb_switch=%d > max=%d)",
-                 idx + 1, local_nb_switch, BMU_NB_SWITCH_MAX);
-        switch_battery(ctx, idx, false);
-        /* Update state under mutex */
-        if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-            ctx->battery_state[idx] = BMU_STATE_LOCKED;
-            xSemaphoreGive(ctx->state_mutex);
-        }
-        return ESP_OK; /* Locked — no further processing until reboot */
+    for (int t = 0; t < ctx->nb_tca; t++) {
+        if (tca_present(&ctx->tca_devices[t])) bmu_tca9535_all_off(&ctx->tca_devices[t]);
     }
-    /* Protection checks: voltage, current, imbalance */
-    else if (!is_voltage_in_range(v_mv) || !is_current_in_range(i_a) ||
-             (v_confirmed && v_jump)) {
-        /* Voltage ou courant hors range — deconnexion immediate */
-        state = BMU_STATE_DISCONNECTED;
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        force_off(ctx, i); /* sans transaction si l'écriture a été relue */
+        led(ctx, i, true, false);
+        set_state(ctx, i, BMU_STATE_DISCONNECTED);
+    }
+
+    /* Relecture immédiate, comme pour un défaut de voie */
+    float again_a = 0;
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        if (!(loaded & (1u << i))) continue;
+        float v_mv = 0, i_a = 0;
+        again_a += read_channel(ctx, i, &v_mv, &i_a) ? i_a : samples[i].i_a;
+    }
+    result.opened = true;
+    result.net_a = sum_a;
+    result.confirmed = fabs(again_a) > carriers * limit_a;
+    if (!result.confirmed) {
+        result.confirmed = ctx->overload_seen && now_ms() - ctx->overload_ms < BMU_OVERLOAD_REPEAT_MS;
+        ctx->overload_seen = true;
+        ctx->overload_ms = now_ms();
+        ESP_LOGW(TAG, "Surcharge parc non confirmée (%.1f A) — tout ouvert", sum_a);
+    }
+    if (result.confirmed) {
+        ESP_LOGE(TAG, "SURCHARGE PARC : %.1f A sur %d voies — verrou de parc", sum_a, count);
+        ctx->fleet_overload = true;
+        ctx->store_dirty = true;
+    }
+    return result;
+}
+
+/* ── 3. Défauts durs, jugés et coupés avant toute coupure réversible ─────
+ * Sous surcharge parc confirmée, seule la voie dont le courant est de signe
+ * opposé au courant net est tenue pour fautive ; les défauts de tension restent
+ * jugés. */
+static void judge_hard_fault(bmu_protection_ctx_t *ctx, int idx, sample_t *s,
+                             const overload_t *overload)
+{
+    if (!s->decide || ctx->error_latched[idx]) return;
+
+    const float v_mv = s->v_mv, i_a = s->i_a;
+    const auto hard_fault = [&](float v, float i) {
+        return v > BMU_MAX_VOLTAGE_MV ||
+               (hard_current(ctx, idx, i) && !(overload->confirmed && i * overload->net_a >= 0));
+    };
+    if (!hard_fault(v_mv, i_a)) return;
+
+    /* Coupure dès la première lecture en défaut dur, puis relecture immédiate :
+     * ERROR (verrouillé, acquittement à l'écran) seulement si elle confirme. La
+     * conversion INA237 en cours (64 × 1,08 ms) date encore d'avant la coupure.
+     * Sur-tension (v > MAX) : une source en sur-tension déversée sur le bus
+     * parallèle est dangereuse (audit C1). */
+    ctx->rint_open[idx] = false;
+    force_off(ctx, idx);
+    float v2 = 0, i2 = 0;
+    const bool read_ok = read_channel(ctx, idx, &v2, &i2);
+    if (read_ok && hard_fault(v2, i2)) {
+        ESP_LOGE(TAG, "BAT[%d] ERROR V=%.0fmV I=%.3fA — immediate OFF", idx + 1, v_mv, i_a);
+        latch_error(ctx, idx);
+        return;
+    }
+    ESP_LOGW(TAG, "BAT[%d] défaut non confirmé V=%.0fmV I=%.3fA — coupée", idx + 1, v_mv, i_a);
+    s->decide = false;
+    led(ctx, idx, true, false);
+    set_state(ctx, idx, BMU_STATE_DISCONNECTED);
+    if (!read_ok) {
+        ctx->meas_ok[idx] = false;
+    } else if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        ctx->battery_voltages[idx] = v2;
+        ctx->battery_currents[idx] = i2;
+        xSemaphoreGive(ctx->state_mutex);
+    }
+}
+
+/* ── 4. Coupures réversibles et déséquilibre d'une voie ──────────────── */
+static void judge_channel(bmu_protection_ctx_t *ctx, int idx, sample_t *s, float max_mv)
+{
+    if (!s->decide) return;
+    s->decide = false; /* redevient vrai si la voie reste candidate */
+
+    const float v_mv = s->v_mv, i_a = s->i_a;
+    const bool connected = s->connected && is_live(ctx, idx, ctx->battery_state[idx]);
+
+    if (ctx->error_latched[idx]) {
+        /* Clignotement LED rouge (toggle à chaque cycle) */
+        static bool s_blink_phase[BMU_MAX_BATTERIES] = {};
+        s_blink_phase[idx] = !s_blink_phase[idx];
+        led(ctx, idx, s_blink_phase[idx], false);
+        set_state(ctx, idx, BMU_STATE_ERROR);
+        return;
+    }
+    if (ctx->locked[idx]) return;
+
+    const bool present_voltage = v_mv >= 1000; /* < 1 V : pas de batterie */
+    if (present_voltage && ctx->nb_switch[idx] > BMU_NB_SWITCH_MAX) {
+        latch_locked(ctx, idx);
+        return;
+    }
+
+    if (!is_voltage_in_range(v_mv) || !is_current_in_range(i_a) || s->jumped) {
         ctx->imbalance_count[idx] = 0;
-        ESP_LOGW(TAG, "BAT[%d] PROT: V=%.0f I=%.3f — hors range", idx + 1, v_mv, i_a);
-    }
-    else if (!is_imbalance_ok(v_mv, fleet_max_mv)) {
-        /* Imbalance — deconnexion seulement apres N cycles consecutifs */
-        ctx->imbalance_count[idx]++;
-        if (ctx->imbalance_count[idx] >= BMU_IMBALANCE_CONFIRM_CYCLES) {
-            state = BMU_STATE_DISCONNECTED;
-            ESP_LOGW(TAG, "BAT[%d] IMBALANCE confirme (%d cycles): V=%.0f fleet=%.0f diff=%.0f",
-                     idx + 1, ctx->imbalance_count[idx], v_mv, fleet_max_mv, fleet_max_mv - v_mv);
-            ctx->imbalance_count[idx] = 0;
+        ctx->rint_open[idx] = false;
+        if (connected) {
+            ESP_LOGW(TAG, "BAT[%d] PROT: V=%.0f I=%.3f — hors range", idx + 1, v_mv, i_a);
+            cut(ctx, idx);
         } else {
-            ESP_LOGD(TAG, "BAT[%d] imbalance %d/%d: V=%.0f fleet=%.0f diff=%.0f",
-                     idx + 1, ctx->imbalance_count[idx], BMU_IMBALANCE_CONFIRM_CYCLES,
-                     v_mv, fleet_max_mv, fleet_max_mv - v_mv);
-            state = local_prev_state;
+            set_state(ctx, idx, BMU_STATE_DISCONNECTED);
         }
-    }
-    /* All protection checks pass — reset imbalance counter */
-    else {
-        ctx->imbalance_count[idx] = 0;
-
-        /* Already connected — stay CONNECTED */
-        if (local_prev_state == BMU_STATE_CONNECTED ||
-            local_prev_state == BMU_STATE_RECONNECTING) {
-            state = BMU_STATE_CONNECTED;
-        }
-        /* First connection (never switched) */
-        else if (local_nb_switch == 0) {
-            state = BMU_STATE_RECONNECTING;
-        }
-        /* Reconnect eligible after delay */
-        else if (local_nb_switch <= BMU_NB_SWITCH_MAX &&
-                 (now_ms() - local_reconnect_time > BMU_RECONNECT_DELAY_MS)) {
-            state = BMU_STATE_RECONNECTING;
-        }
-        /* Waiting for reconnect delay — stay disconnected */
-        else {
-            state = BMU_STATE_DISCONNECTED;
-        }
+        return;
     }
 
-    /* ── Act on state ─────────────────────────────────────────────── */
-    switch (state) {
-    case BMU_STATE_CONNECTED:
-        ESP_LOGD(TAG, "BAT[%d] connected V=%.0fmV I=%.3fA", idx + 1, v_mv, i_a);
-        break;
-
-    case BMU_STATE_RECONNECTING:
-        if (is_voltage_in_range(v_mv) && is_current_in_range(i_a)) {
-            ESP_LOGI(TAG, "BAT[%d] reconnecting", idx + 1);
-            switch_battery(ctx, idx, true);
-            if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-                ctx->nb_switch[idx]++;
-                ctx->reconnect_time_ms[idx] = now_ms();
-                xSemaphoreGive(ctx->state_mutex);
+    if (connected) {
+        /* Déconnexion sur écart seulement après N cycles consécutifs */
+        if (max_mv - v_mv > BMU_IMBALANCE_CUT_MV) {
+            if (++ctx->imbalance_count[idx] >= BMU_IMBALANCE_CONFIRM_CYCLES) {
+                ESP_LOGW(TAG, "BAT[%d] IMBALANCE confirme: V=%.0f fleet=%.0f",
+                         idx + 1, v_mv, max_mv);
+                ctx->imbalance_count[idx] = 0;
+                cut(ctx, idx);
             }
         } else {
-            ESP_LOGD(TAG, "BAT[%d] reconnect criteria not met", idx + 1);
+            ctx->imbalance_count[idx] = 0;
+            set_state(ctx, idx, BMU_STATE_CONNECTED);
+            if (ctx->nb_switch[idx] > 0 &&
+                now_ms() - ctx->connected_since_ms[idx] >= BMU_SWITCH_COUNT_RESET_MS) {
+                ctx->nb_switch[idx] = 0;
+            }
         }
-        break;
-
-    case BMU_STATE_DISCONNECTED:
-        if (local_prev_state != BMU_STATE_DISCONNECTED) {
-            ESP_LOGI(TAG, "BAT[%d] disconnected V=%.0fmV I=%.3fA", idx + 1, v_mv, i_a);
-            switch_battery(ctx, idx, false);
-        }
-        /* Ne pas re-appeler switch_battery si deja OFF — economise I2C + 50ms */
-#if CONFIG_BMU_RINT_ENABLED
-        if (local_prev_state != BMU_STATE_DISCONNECTED) {
-            bmu_rint_on_disconnect(idx, v_mv, i_a);
-        }
-#endif
-        break;
-
-    case BMU_STATE_ERROR:
-        ESP_LOGE(TAG, "BAT[%d] ERROR V=%.0fmV I=%.3fA — immediate OFF",
-                 idx + 1, v_mv, i_a);
-        force_off(ctx, idx);
-        if (idx / 4 < ctx->nb_tca) {
-            /* Clignotement LED rouge (~1 Hz, toggle à chaque passage 500ms) */
-            static bool s_blink_phase[BMU_MAX_BATTERIES] = {};
-            s_blink_phase[idx] = !s_blink_phase[idx];
-            bmu_tca9535_set_led(&ctx->tca_devices[idx / 4], idx % 4,
-                                s_blink_phase[idx], false);
-        }
-        break;
-
-    case BMU_STATE_LOCKED:
-        break; /* Already handled above */
+        return;
     }
 
-    /* Update state under mutex */
-    if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        ctx->battery_state[idx] = state;
+    /* Ouverte et dans les limites : candidate à la reconnexion */
+    ctx->imbalance_count[idx] = 0;
+    s->decide = true;
+}
+
+/* ── 5. Reconnexion automatique ──────────────────────────────────────── */
+static void reconnect(bmu_protection_ctx_t *ctx, const sample_t *samples)
+{
+    const bool empty = bus_is_empty(ctx);
+    float bus_mv = 0;
+    if (empty) {
+        /* Tout le bus est tombé : une mesure R_int en cours est sans objet, sa
+         * voie rejoint le groupe au lieu de se refermer seule. */
+        for (int i = 0; i < ctx->nb_ina; i++) ctx->rint_open[i] = false;
+        if (bus_waiting(ctx, -1)) return;
+    } else if (bus_estimate(ctx, &bus_mv) != ESP_OK) {
+        return;
+    }
+    uint32_t candidates = 0;
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        if (!samples[i].decide || channel_ready(ctx, i, 0) != ESP_OK) continue;
+        if (ctx->nb_switch[i] >= BMU_NB_SWITCH_MAX && !ctx->overload_reclose[i]) {
+            latch_locked(ctx, i);
+            continue;
+        }
+        /* Jugées une à une sur le bus d'avant toute fermeture de ce cycle */
+        if (!empty && reference_check(ctx, ctx->battery_voltages[i]) != ESP_OK) continue;
+        candidates |= 1u << i;
+    }
+    /* Les voies fermées ensemble tiennent entre elles dans une fenêtre */
+    candidates = largest_group(ctx, candidates, bus_mv);
+    if (candidates == 0) return;
+
+    uint32_t uncounted = 0; /* refermetures qui suivent une surcharge parc */
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        if (ctx->overload_reclose[i]) uncounted |= 1u << i;
+    }
+    const uint32_t done = close_group(ctx, candidates);
+    if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        for (int i = 0; i < ctx->nb_ina; i++) {
+            if (done & ~uncounted & (1u << i)) ctx->nb_switch[i]++; /* seule transition comptée */
+        }
         xSemaphoreGive(ctx->state_mutex);
     }
-
-    return ESP_OK;
 }
 
 esp_err_t bmu_protection_all_off(bmu_protection_ctx_t *ctx)
 {
+    esp_err_t result = ESP_OK;
     for (int t = 0; t < ctx->nb_tca; t++) {
         if (ctx->tca_devices[t].dev == NULL) continue;
-        bmu_tca9535_all_off(&ctx->tca_devices[t]);
+        const esp_err_t ret = bmu_tca9535_all_off(&ctx->tca_devices[t]);
+        if (ret != ESP_OK) result = ret;
+        for (int i = 4 * t; i < 4 * t + 4; i++) {
+            if (ret != ESP_OK) {
+                if (ctx->closed[i]) ctx->off_unconfirmed[i] = true;
+                continue;
+            }
+            force_off(ctx, i); /* sans transaction : met le suivi à jour */
+            set_state(ctx, i, BMU_STATE_DISCONNECTED);
+        }
     }
-    return ESP_OK;
+    return result;
+}
+
+/* Mesure courante dans les limites : la cause d'un verrou a disparu. */
+static bool cause_gone(const bmu_protection_ctx_t *ctx, int idx)
+{
+    return ctx->meas_ok[idx] &&
+           is_voltage_in_range(ctx->battery_voltages[idx]) &&
+           is_current_in_range(ctx->battery_currents[idx]) &&
+           bmu_i2c_health_can_reconnect(&ctx->ina_health[idx]);
 }
 
 esp_err_t bmu_protection_reset_switch_count(bmu_protection_ctx_t *ctx, int idx)
 {
     if (idx < 0 || idx >= BMU_MAX_BATTERIES) return ESP_ERR_INVALID_ARG;
-    if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        ctx->nb_switch[idx] = 0;
-        ctx->reconnect_time_ms[idx] = 0;
+    if (ctx->error_latched[idx]) return ESP_ERR_NOT_ALLOWED;
+
+    const bool was_locked = ctx->locked[idx];
+    if (was_locked && !cause_gone(ctx, idx)) return ESP_ERR_INVALID_STATE;
+
+    if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    ctx->nb_switch[idx] = 0;
+    if (was_locked) {
+        ctx->locked[idx] = false;
         ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
-        xSemaphoreGive(ctx->state_mutex);
+        ctx->store_dirty = true;
     }
+    xSemaphoreGive(ctx->state_mutex);
+    return ESP_OK;
+}
+
+esp_err_t bmu_protection_ack_error(bmu_protection_ctx_t *ctx, int idx)
+{
+    if (idx < 0 || idx >= BMU_MAX_BATTERIES) return ESP_ERR_INVALID_ARG;
+    if (!ctx->error_latched[idx] || !cause_gone(ctx, idx)) return ESP_ERR_INVALID_STATE;
+
+    ctx->error_latched[idx] = false;
+    ctx->store_dirty = true;
+    set_state(ctx, idx, BMU_STATE_DISCONNECTED);
+    led(ctx, idx, true, false);
+    ESP_LOGW(TAG, "BAT[%d] ERROR acquitté", idx + 1);
     return ESP_OK;
 }
 
@@ -549,37 +939,102 @@ void bmu_protection_set_channel_hold(bmu_protection_ctx_t *ctx, int idx, bool ho
     if (!hold || was) return;
 
     ESP_LOGW(TAG, "BAT[%d] voie coupée : capteur ou TCA9535 ne répond pas", idx + 1);
+    ctx->rint_open[idx] = false;
     force_off(ctx, idx);
-    led_red(ctx, idx);
-    if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (ctx->battery_state[idx] != BMU_STATE_LOCKED) {
-            ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
-        }
-        xSemaphoreGive(ctx->state_mutex);
-    }
+    led(ctx, idx, true, false);
+    set_state(ctx, idx, BMU_STATE_DISCONNECTED);
 }
 
 void bmu_protection_channel_changed(bmu_protection_ctx_t *ctx, int idx)
 {
     if (idx < 0 || idx >= BMU_MAX_BATTERIES) return;
+    ctx->rint_open[idx] = false;
+    ctx->meas_ok[idx] = false;
     force_off(ctx, idx);
-    if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (ctx->battery_state[idx] != BMU_STATE_LOCKED) {
-            ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
+    const bool taken = xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE;
+    ctx->battery_state[idx] = latched_or(ctx, idx, BMU_STATE_DISCONNECTED);
+    ctx->battery_voltages[idx] = 0;
+    ctx->battery_currents[idx] = 0;
+    ctx->imbalance_count[idx] = 0;
+    ctx->v_suspect_count[idx] = 0;
+    ctx->ina_health[idx].score = BMU_HEALTH_SCORE_INIT;
+    ctx->ina_health[idx].consec_fails = 0;
+    if (taken) xSemaphoreGive(ctx->state_mutex);
+}
+
+/* ── Actions de déblocage et levée groupée ─────────────────────────── */
+esp_err_t bmu_protection_unlock_all(bmu_protection_ctx_t *ctx)
+{
+    esp_err_t result = ESP_OK;
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        if (ctx->locked[i] && bmu_protection_reset_switch_count(ctx, i) != ESP_OK) {
+            result = ESP_ERR_INVALID_STATE;
         }
-        ctx->battery_voltages[idx] = 0;
-        ctx->battery_currents[idx] = 0;
-        ctx->imbalance_count[idx] = 0;
-        ctx->v_suspect_count[idx] = 0;
-        ctx->ina_health[idx].score = BMU_HEALTH_SCORE_INIT;
-        ctx->ina_health[idx].consec_fails = 0;
-        xSemaphoreGive(ctx->state_mutex);
     }
+    return result;
+}
+
+esp_err_t bmu_protection_confirm_board_removed(bmu_protection_ctx_t *ctx, int idx)
+{
+    if (idx < 0 || idx >= ctx->nb_ina) return ESP_ERR_INVALID_ARG;
+    const int first = idx - idx % 4;
+    if (tca_present(&ctx->tca_devices[idx / 4])) return ESP_ERR_INVALID_STATE;
+    for (int i = first; i < first + 4; i++) {
+        if (ctx->ina_devices[i].ready) return ESP_ERR_INVALID_STATE;
+    }
+    for (int i = first; i < first + 4; i++) {
+        ctx->removal_confirmed[i] = true;
+        ctx->closed[i] = false;
+        ctx->off_unconfirmed[i] = false;
+        ctx->rint_open[i] = false;
+    }
+    ESP_LOGW(TAG, "Carte %d déclarée retirée par l'opérateur", idx / 4);
+    return ESP_OK;
+}
+
+bool bmu_protection_fleet_overload(const bmu_protection_ctx_t *ctx)
+{
+    return ctx != NULL && ctx->fleet_overload;
+}
+
+esp_err_t bmu_protection_ack_overload(bmu_protection_ctx_t *ctx)
+{
+    if (!ctx->fleet_overload) return ESP_ERR_INVALID_STATE;
+    /* Cause encore là : une voie porte toujours plus que le seuil */
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        if (ctx->meas_ok[i] && !is_current_in_range(ctx->battery_currents[i])) {
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+    ctx->fleet_overload = false;
+    ctx->store_dirty = true;
+    ESP_LOGW(TAG, "Surcharge parc acquittée");
+    return ESP_OK;
+}
+
+esp_err_t bmu_protection_reset_store(bmu_protection_ctx_t *ctx)
+{
+    if (ctx->store_ok) return ESP_ERR_INVALID_STATE;
+    /* Redevenue lisible : ses verrous sont gardés. Ceux posés depuis le
+     * démarrage sont conservés dans tous les cas. */
+    bmu_persist_t stored;
+    if (bmu_protection_store_load(&stored) == ESP_OK) apply_stored(ctx, &stored);
+    for (int i = 0; i < ctx->nb_ina; i++) set_state(ctx, i, ctx->battery_state[i]);
+    ctx->store_ok = true;
+    ctx->store_dirty = true;
+    ctx->store_retry_ms = 0;
+    persist_flush(ctx);
+    if (ctx->store_dirty) {
+        ctx->store_ok = false;
+        return ESP_FAIL;
+    }
+    ESP_LOGW(TAG, "Verrous réinitialisés par l'opérateur");
+    return ESP_OK;
 }
 
 bool bmu_protection_may_close(bmu_protection_ctx_t *ctx, int idx)
 {
-    return may_switch_on(ctx, idx) && bmu_protection_get_state(ctx, idx) == BMU_STATE_CONNECTED;
+    return idx >= 0 && idx < ctx->nb_ina && close_allowed(ctx, idx, 0) == ESP_OK;
 }
 
 bmu_battery_state_t bmu_protection_get_state(bmu_protection_ctx_t *ctx, int idx)
@@ -640,83 +1095,170 @@ esp_err_t bmu_protection_get_switch_count(bmu_protection_ctx_t *ctx, int idx,
     return ESP_OK;
 }
 
-/* ── Web-initiated switch — validates through protection ──────────────── */
+/* ── ON / OFF demandé par l'opérateur (écran, BLE) ─────────────────── */
 esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int idx, bool on)
 {
-    if (idx < 0 || idx >= ctx->nb_ina) return ESP_ERR_INVALID_ARG;
+    if (idx < 0 || idx >= ctx->nb_ina || idx / 4 >= ctx->nb_tca) return ESP_ERR_INVALID_ARG;
 
-    bmu_battery_state_t state = bmu_protection_get_state(ctx, idx);
-
-    /* Rejeter les etats dangereux */
-    if (state == BMU_STATE_LOCKED) {
-        ESP_LOGW(TAG, "BAT[%d] web switch rejected — LOCKED", idx + 1);
-        return ESP_ERR_NOT_ALLOWED;
+    if (!on) {
+        ctx->rint_open[idx] = false;
+        const esp_err_t ret = force_off(ctx, idx);
+        led(ctx, idx, true, false);
+        set_state(ctx, idx, BMU_STATE_DISCONNECTED);
+        if (!ctx->operator_off[idx]) {
+            ctx->operator_off[idx] = true;
+            ctx->store_dirty = true;
+        }
+        return ret;
     }
-    if (on && state == BMU_STATE_ERROR) {
-        ESP_LOGW(TAG, "BAT[%d] web switch ON rejected — ERROR state", idx + 1);
-        return ESP_ERR_NOT_ALLOWED;
-    }
 
-    if (on && !may_switch_on(ctx, idx)) {
-        ESP_LOGW(TAG, "BAT[%d] web switch ON rejected — capteur ou TCA absent", idx + 1);
+    /* Déjà connectée : rien ne change */
+    if (is_live(ctx, idx, bmu_protection_get_state(ctx, idx))) return ESP_OK;
+
+    esp_err_t ret = channel_ready(ctx, idx, CLOSE_IGNORE_OPERATOR_OFF);
+    if (ret == ESP_ERR_NOT_FINISHED) {
+        ret = ESP_ERR_INVALID_STATE; /* son propre délai */
+    } else {
+        ret = close_allowed(ctx, idx, CLOSE_IGNORE_OPERATOR_OFF);
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "BAT[%d] ON refusé (%s)", idx + 1, esp_err_to_name(ret));
+        return ret;
+    }
+    ret = close_one(ctx, idx);
+    if (ret == ESP_OK && ctx->operator_off[idx]) {
+        ctx->operator_off[idx] = false;
+        ctx->store_dirty = true;
+    }
+    return ret;
+}
+
+/* ── R_int : ouverture et refermeture demandées à la protection ────── */
+static esp_err_t rint_open_channel(bmu_protection_ctx_t *ctx, int idx)
+{
+    if (!ctx->store_ok || !may_switch_on(ctx, idx) || !bmu_protection_topology_ok(ctx) ||
+        !ctx->meas_ok[idx] || ctx->off_unconfirmed[idx] ||
+        !is_live(ctx, idx, bmu_protection_get_state(ctx, idx))) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* Pour switch ON: valider tension dans la plage securisee */
-    if (on) {
-        float v_mv = bmu_protection_get_voltage(ctx, idx);
-        if (v_mv < BMU_MIN_VOLTAGE_MV || v_mv > BMU_MAX_VOLTAGE_MV) {
-            ESP_LOGW(TAG, "BAT[%d] web switch ON rejected — voltage %.0f mV out of range",
-                     idx + 1, v_mv);
+    int others = 0;
+    for (int j = 0; j < ctx->nb_ina; j++) {
+        if (ctx->error_latched[j] || ctx->locked[j] || ctx->rint_open[j]) {
             return ESP_ERR_INVALID_STATE;
         }
-        /* Audit H5 : refuser le ON si le verrou « N reconnexions » est atteint,
-         * sinon le web contourne le LOCKED appliqué par la state machine. */
-        int nb_sw = 0;
-        if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-            nb_sw = ctx->nb_switch[idx];
-            xSemaphoreGive(ctx->state_mutex);
-        }
-        if (nb_sw > BMU_NB_SWITCH_MAX) {
-            ESP_LOGW(TAG, "BAT[%d] web switch ON rejected — lock atteint (sw=%d)",
-                     idx + 1, nb_sw);
-            return ESP_ERR_NOT_ALLOWED;
+        if (j != idx && is_live(ctx, j, bmu_protection_get_state(ctx, j))) others++;
+    }
+    if (others == 0) return ESP_ERR_INVALID_STATE;
+
+    /* La charge de la voie, répartie sur les autres, doit laisser chacune sous
+     * BMU_RINT_TRANSFER_RATIO du seuil de courant réversible. */
+    const float limit_a = BMU_RINT_TRANSFER_RATIO * BMU_MAX_CURRENT_MA / 1000.0f;
+    const float share_a = ctx->battery_currents[idx] / others;
+    for (int j = 0; j < ctx->nb_ina; j++) {
+        if (j == idx || !is_live(ctx, j, bmu_protection_get_state(ctx, j))) continue;
+        if (!ctx->meas_ok[j] || fabs(ctx->battery_currents[j] + share_a) > limit_a) {
+            ESP_LOGW(TAG, "BAT[%d] R_int refusée : charge non reportable sur BAT[%d]",
+                     idx + 1, j + 1);
+            return ESP_ERR_INVALID_STATE;
         }
     }
 
-    int tca_idx = idx / 4;
-    int channel = idx % 4;
-    if (tca_idx >= ctx->nb_tca) return ESP_ERR_INVALID_ARG;
-
-    esp_err_t ret = on ? bmu_tca9535_switch_battery(&ctx->tca_devices[tca_idx], channel, true)
-                       : force_off(ctx, idx);
-    if (ret != ESP_OK && !on) {
-        /* Demande OFF non confirmée : l'état bascule quand même pour que la
-         * tâche de protection réaffirme l'ordre. */
-        if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
-            xSemaphoreGive(ctx->state_mutex);
-        }
-    }
-    if (ret == ESP_OK) {
-        bmu_tca9535_set_led(&ctx->tca_devices[tca_idx], channel, !on, on);
-
-        /* Mettre a jour l'etat et le compteur de switch — meme logique
-         * que la state machine automatique pour coherence */
-        if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            if (on) {
-                ctx->nb_switch[idx]++;
-                ctx->reconnect_time_ms[idx] = esp_timer_get_time() / 1000;
-                ctx->battery_state[idx] = BMU_STATE_RECONNECTING;
-            } else {
-                ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
-            }
-            xSemaphoreGive(ctx->state_mutex);
-        }
-        ESP_LOGI(TAG, "BAT[%d] web switch %s OK (sw=%d)",
-                 idx + 1, on ? "ON" : "OFF", ctx->nb_switch[idx]);
-    }
+    ctx->rint_open[idx] = true;
+    ctx->rint_open_ms[idx] = now_ms();
+    set_state(ctx, idx, BMU_STATE_DISCONNECTED);
+    const esp_err_t ret = force_off(ctx, idx);
+    led(ctx, idx, true, false);
     return ret;
+}
+
+/* ESP_ERR_NOT_FINISHED : la voie reste réservée, redemander plus tard. */
+static esp_err_t rint_close_channel(bmu_protection_ctx_t *ctx, int idx)
+{
+    if (!ctx->rint_open[idx]) return ESP_ERR_INVALID_STATE; /* coupée entre-temps */
+
+    const esp_err_t ret = close_allowed(ctx, idx, CLOSE_AFTER_RINT);
+    if (ret == ESP_ERR_NOT_FINISHED) return ret;
+    ctx->rint_open[idx] = false;
+    return ret == ESP_OK ? close_one(ctx, idx) : ret;
+}
+
+/* ── File de commandes ─────────────────────────────────────────────── */
+static esp_err_t post_cmd(bmu_protection_ctx_t *ctx, bmu_cmd_type_t type, uint8_t battery_idx,
+                          bool on, uint32_t ttl_ms, uint32_t *ticket)
+{
+    if (ctx == NULL || ctx->queues.q_cmd == NULL) return ESP_ERR_INVALID_STATE;
+
+    bmu_cmd_t cmd = {};
+    cmd.type = type;
+    cmd.ticket = __atomic_add_fetch(&ctx->next_ticket, 1, __ATOMIC_SEQ_CST);
+    cmd.deadline_ms = now_ms() + ttl_ms;
+    cmd.payload.web_switch.battery_idx = battery_idx;
+    cmd.payload.web_switch.on = on;
+    if (xQueueSend(ctx->queues.q_cmd, &cmd, 0) != pdTRUE) return ESP_ERR_NO_MEM;
+    if (ticket != NULL) *ticket = cmd.ticket;
+    return ESP_OK;
+}
+
+esp_err_t bmu_protection_post(bmu_protection_ctx_t *ctx, bmu_cmd_type_t type,
+                              uint8_t battery_idx, bool on, uint32_t *ticket)
+{
+    return post_cmd(ctx, type, battery_idx, on, BMU_CMD_TTL_MS, ticket);
+}
+
+bool bmu_protection_get_result(bmu_protection_ctx_t *ctx, uint32_t ticket, esp_err_t *out)
+{
+    bool done = false;
+    if (ticket != 0 && xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (ctx->results[ticket % BMU_CMD_RESULTS].ticket == ticket) {
+            *out = ctx->results[ticket % BMU_CMD_RESULTS].result;
+            done = true;
+        }
+        xSemaphoreGive(ctx->state_mutex);
+    }
+    return done;
+}
+
+esp_err_t bmu_protection_request(bmu_protection_ctx_t *ctx, bmu_cmd_type_t type,
+                                 uint8_t battery_idx, bool on, uint32_t timeout_ms)
+{
+    uint32_t ticket = 0;
+    esp_err_t ret = post_cmd(ctx, type, battery_idx, on, timeout_ms, &ticket);
+    if (ret != ESP_OK) return ret;
+
+    for (uint32_t waited = 0; waited < timeout_ms; waited += 10) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        if (bmu_protection_get_result(ctx, ticket, &ret)) return ret;
+    }
+    return ESP_ERR_TIMEOUT;
+}
+
+static esp_err_t execute_channel_cmd(bmu_protection_ctx_t *ctx, const bmu_cmd_t *cmd)
+{
+    /* Un appelant qui n'attend plus ne doit pas voir sa commande s'exécuter
+     * plus tard. Un OFF est toujours exécuté. */
+    const bool is_off = cmd->type == CMD_WEB_SWITCH && !cmd->payload.web_switch.on;
+    if (!is_off && cmd->deadline_ms != 0 && now_ms() > cmd->deadline_ms) return ESP_ERR_TIMEOUT;
+
+    if (cmd->type == CMD_UNLOCK_ALL) return bmu_protection_unlock_all(ctx);
+    if (cmd->type == CMD_RESET_STORE) return bmu_protection_reset_store(ctx);
+    if (cmd->type == CMD_ACK_OVERLOAD) return bmu_protection_ack_overload(ctx);
+
+    const int idx = cmd->payload.web_switch.battery_idx;
+    if (idx >= ctx->nb_ina) return ESP_ERR_INVALID_ARG;
+
+    switch (cmd->type) {
+    case CMD_WEB_SWITCH:
+        ESP_LOGI(TAG, "CMD switch bat=%d on=%d", idx, cmd->payload.web_switch.on);
+        return bmu_protection_web_switch(ctx, idx, cmd->payload.web_switch.on);
+    case CMD_RESET:      return bmu_protection_reset_switch_count(ctx, idx);
+    case CMD_ACK_ERROR:  return bmu_protection_ack_error(ctx, idx);
+    case CMD_RINT_OPEN:  return rint_open_channel(ctx, idx);
+    case CMD_RINT_CLOSE: return rint_close_channel(ctx, idx);
+    case CMD_RINT_ABORT: ctx->rint_open[idx] = false; return ESP_OK;
+    case CMD_CONFIRM_BOARD_REMOVED: return bmu_protection_confirm_board_removed(ctx, idx);
+    default:             return ESP_ERR_INVALID_ARG;
+    }
 }
 
 esp_err_t bmu_protection_update_topology(bmu_protection_ctx_t *ctx,
@@ -733,20 +1275,15 @@ esp_err_t bmu_protection_update_topology(bmu_protection_ctx_t *ctx,
 
     uint8_t old_nb_ina = ctx->nb_ina;
 
-    /* Init state for newly added battery slots */
-    for (int i = old_nb_ina; i < new_nb_ina; i++) {
-        ctx->battery_state[i] = BMU_STATE_DISCONNECTED;
+    /* Emplacements ajoutés ou retirés : mesures remises à zéro. Les verrous
+     * suivent l'emplacement ; le compteur reste avec LOCKED. */
+    const int low = old_nb_ina < new_nb_ina ? old_nb_ina : new_nb_ina;
+    const int high = old_nb_ina < new_nb_ina ? new_nb_ina : old_nb_ina;
+    for (int i = low; i < high; i++) {
+        ctx->battery_state[i] = latched_or(ctx, i, BMU_STATE_DISCONNECTED);
         ctx->battery_voltages[i] = 0;
-        ctx->nb_switch[i] = 0;
-        ctx->reconnect_time_ms[i] = 0;
-    }
-
-    /* Clear state for removed battery slots */
-    for (int i = new_nb_ina; i < old_nb_ina; i++) {
-        ctx->battery_state[i] = BMU_STATE_DISCONNECTED;
-        ctx->battery_voltages[i] = 0;
-        ctx->nb_switch[i] = 0;
-        ctx->reconnect_time_ms[i] = 0;
+        ctx->meas_ok[i] = false;
+        if (!ctx->locked[i]) ctx->nb_switch[i] = 0;
     }
 
     ctx->nb_ina = new_nb_ina;
@@ -781,20 +1318,23 @@ void bmu_protection_publish_snapshot(bmu_protection_ctx_t *ctx) {
     int count_connected = 0;
 
     /* Copie de tout l'état partagé sous state_mutex (audit H1) : sans cela,
-     * la lecture concurrente avec check_battery_ex / le hotplug (qui compacte
-     * les tableaux) produit un snapshot incohérent diffusé au balancer,
+     * la lecture concurrente avec la mesure / le hotplug (qui compacte
+     * les tableaux) produit un snapshot incohérent diffusé au
      * display, cloud et BLE. xQueueOverwrite est fait hors mutex ensuite. */
     if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
         return; /* mutex indisponible — on saute la publication de ce cycle */
     }
     snap.nb_batteries = ctx->nb_ina;
     snap.topology_ok = bmu_protection_topology_ok(ctx);
+    snap.store_ok = ctx->store_ok;
+    snap.fleet_overload = ctx->fleet_overload;
     for (int i = 0; i < ctx->nb_ina; i++) {
         snap.battery[i].voltage_mv  = ctx->battery_voltages[i];
         snap.battery[i].state       = ctx->battery_state[i];
         snap.battery[i].nb_switches = (uint8_t)ctx->nb_switch[i];
         snap.battery[i].health_score = ctx->ina_health[i].score;
         snap.battery[i].balancer_active = false;
+        snap.battery[i].off_unconfirmed = ctx->off_unconfirmed[i];
         snap.battery[i].current_a = ctx->battery_currents[i];
 
         if (ctx->battery_state[i] == BMU_STATE_CONNECTED ||
@@ -810,8 +1350,6 @@ void bmu_protection_publish_snapshot(bmu_protection_ctx_t *ctx) {
     snap.fleet_max_mv = max_v;
     snap.fleet_mean_mv = count_connected > 0 ? sum_v / count_connected : 0;
 
-    if (ctx->queues.q_balancer)
-        xQueueOverwrite(ctx->queues.q_balancer, &snap);
     if (ctx->queues.q_display)
         xQueueOverwrite(ctx->queues.q_display, &snap);
     if (ctx->queues.q_cloud)
@@ -824,60 +1362,61 @@ void bmu_protection_process_commands(bmu_protection_ctx_t *ctx) {
     if (!ctx->queues.q_cmd) return;
     bmu_cmd_t cmd;
     while (xQueueReceive(ctx->queues.q_cmd, &cmd, 0) == pdTRUE) {
+        esp_err_t result = ESP_OK;
         switch (cmd.type) {
-        case CMD_WEB_SWITCH:
-            ESP_LOGI(TAG, "CMD web_switch bat=%d on=%d",
-                     cmd.payload.web_switch.battery_idx,
-                     cmd.payload.web_switch.on);
-            bmu_protection_web_switch(ctx,
-                                      cmd.payload.web_switch.battery_idx,
-                                      cmd.payload.web_switch.on);
-            break;
         case CMD_TOPOLOGY_CHANGED:
             ESP_LOGI(TAG, "CMD topology nb_ina=%d nb_tca=%d",
                      cmd.payload.topology.nb_ina,
                      cmd.payload.topology.nb_tca);
-            bmu_protection_update_topology(ctx,
-                                           cmd.payload.topology.nb_ina,
-                                           cmd.payload.topology.nb_tca);
+            result = bmu_protection_update_topology(ctx,
+                                                    cmd.payload.topology.nb_ina,
+                                                    cmd.payload.topology.nb_tca);
             break;
-        case CMD_BALANCE_REQUEST: {
-            uint8_t idx = cmd.payload.balance_req.battery_idx;
-            bool on = cmd.payload.balance_req.on;
-            ESP_LOGD(TAG, "CMD balance bat=%d on=%d", idx, on);
-            if (idx >= ctx->nb_ina) break;
-            /* Audit H2/H6 : décider sous mutex, commuter hors mutex.
-             * H6 : ne jamais rallumer (ON) une batterie verrouillée ou hors
-             * plage — le balancer ne doit pas réintroduire un défaut écarté. */
-            bool do_switch = false;
-            if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-                bmu_battery_state_t st = ctx->battery_state[idx];
-                /* Une voie reste CONNECTED pendant sa phase OFF d'équilibrage.
-                 * Ne jamais refermer une voie que la protection, le web ou le
-                 * hotplug ont coupée. */
-                bool eligible = (st == BMU_STATE_CONNECTED);
-                bool block_on = on &&
-                    (ctx->nb_switch[idx] > BMU_NB_SWITCH_MAX ||
-                     ctx->battery_voltages[idx] < BMU_MIN_VOLTAGE_MV ||
-                     ctx->battery_voltages[idx] > BMU_MAX_VOLTAGE_MV);
-                do_switch = eligible && !block_on;
-                xSemaphoreGive(ctx->state_mutex);
-            }
-            if (do_switch) {
-                switch_battery(ctx, idx, on);
-            }
-            break;
-        }
         case CMD_CONFIG_UPDATE:
             ESP_LOGI(TAG, "CMD config_update");
             break;
         case CMD_BUS_RECOVERY:
             ESP_LOGW(TAG, "CMD bus_recovery bus=%d",
                      cmd.payload.bus_recovery.bus_id);
-            bmu_i2c_bus_recover();
+            result = bmu_i2c_bus_recover();
+            break;
+        default:
+            result = execute_channel_cmd(ctx, &cmd);
             break;
         }
+        if (cmd.ticket != 0 && xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            ctx->results[cmd.ticket % BMU_CMD_RESULTS].ticket = cmd.ticket;
+            ctx->results[cmd.ticket % BMU_CMD_RESULTS].result = result;
+            xSemaphoreGive(ctx->state_mutex);
+        }
     }
+}
+
+void bmu_protection_run_cycle(bmu_protection_ctx_t *ctx)
+{
+    const float max_mv = fleet_max_mv(ctx);
+
+    bmu_protection_process_commands(ctx);
+
+    /* Toutes les voies sont mesurées avant de juger : la surcharge parc se lit
+     * sur l'ensemble. */
+    sample_t samples[BMU_MAX_BATTERIES] = {};
+    const int nb = ctx->nb_ina; /* le hotplug peut l'augmenter pendant le cycle */
+    for (int i = 0; i < nb; i++) measure_channel(ctx, i, &samples[i]);
+
+    const overload_t overload = check_fleet_overload(ctx, samples, max_mv);
+    for (int i = 0; i < nb; i++) judge_hard_fault(ctx, i, &samples[i], &overload);
+    for (int i = 0; i < nb; i++) judge_channel(ctx, i, &samples[i], max_mv);
+    /* Aucune attente entre deux coupures ; une seule avant de refermer */
+    if (ctx->cut_done) vTaskDelay(pdMS_TO_TICKS(5));
+    ctx->cut_done = false;
+    if (!overload.opened) reconnect(ctx, samples);
+
+    persist_flush(ctx); /* après toutes les ouvertures du cycle */
+    bmu_protection_publish_snapshot(ctx);
+
+    // Yield to avoid starving lower-prio tasks (display, IDLE)
+    vTaskDelay(1);
 }
 
 static void protection_task(void *arg) {
@@ -908,24 +1447,9 @@ static void protection_task(void *arg) {
     while (true) {
         esp_task_wdt_reset();  /* feed watchdog — debut de cycle */
 
-        bmu_protection_process_commands(ctx);
+        bmu_protection_run_cycle(ctx);
 
-        float fleet_max = bmu_protection_compute_fleet_max(ctx);
-
-        for (int i = 0; i < ctx->nb_ina; i++) {
-            /* Skip batteries volontairement OFF par le balancer (évite nb_switch sur duty-cycle) */
-            if (bmu_balancer_is_off((uint8_t)i)) {
-                vTaskDelay(1);
-                continue;
-            }
-            bmu_protection_check_battery_ex(ctx, i, fleet_max);
-            // Yield between batteries to avoid starving lower-prio tasks (display, IDLE)
-            vTaskDelay(1);
-        }
-
-        esp_task_wdt_reset();  /* feed watchdog — apres boucle batteries */
-
-        bmu_protection_publish_snapshot(ctx);
+        esp_task_wdt_reset();  /* feed watchdog — fin de cycle */
 
         vTaskDelayUntil(&last_wake, period);
     }

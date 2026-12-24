@@ -37,6 +37,9 @@ typedef struct __attribute__((packed)) {
 static ble_control_status_t s_last_status = { 0, 0xFF, 0 };
 static uint16_t s_status_val_handle = 0;
 
+/* Attente du résultat : deux cycles de protection et de la marge. */
+#define CTRL_CMD_TIMEOUT_MS 1000
+
 /* ── Envoi de la notification status ─────────────────────────────── */
 static void notify_status(void)
 {
@@ -174,7 +177,9 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
             return 0;
         }
 
-        esp_err_t ret = bmu_protection_web_switch(prot, battery_idx, on_off != 0);
+        /* Exécutée par la tâche de protection */
+        esp_err_t ret = bmu_protection_request(prot, CMD_WEB_SWITCH, battery_idx,
+                                               on_off != 0, CTRL_CMD_TIMEOUT_MS);
         if (ret == ESP_OK) {
             s_last_status.result = 0;
             ESP_LOGI(TAG, "Switch bat[%d] -> %s", battery_idx, on_off ? "ON" : "OFF");
@@ -190,25 +195,35 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     }
 
     case CTRL_CHR_RESET: {
-        if (read_write_payload(ctxt, buf, sizeof(buf), &len) != 0 || len != 1) {
+        /* [voie] : remise à zéro de la voie (lève LOCKED, jamais ERROR).
+         * [voie, action] : 1 = lever tous les LOCKED, 2 = carte de la voie
+         * retirée, 3 = réinitialiser les verrous perdus. */
+        static const bmu_cmd_type_t ACTIONS[] = {
+            CMD_RESET, CMD_UNLOCK_ALL, CMD_CONFIRM_BOARD_REMOVED, CMD_RESET_STORE,
+        };
+        if (read_write_payload(ctxt, buf, sizeof(buf), &len) != 0 || len < 1 || len > 2) {
             ESP_LOGW(TAG, "Reset: payload invalide (len=%d)", len);
             return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         }
         uint8_t battery_idx = buf[0];
+        const uint8_t action = len == 2 ? buf[1] : 0;
 
         s_last_status.last_cmd = 1;
         s_last_status.battery_idx = battery_idx;
 
-        if (battery_idx >= nb_ina) {
-            ESP_LOGW(TAG, "Reset: index invalide %d", battery_idx);
+        const bool per_channel = action == 0 || action == 2;
+        if (action >= sizeof(ACTIONS) / sizeof(ACTIONS[0]) ||
+            (per_channel && battery_idx >= nb_ina)) {
+            ESP_LOGW(TAG, "Reset: index %d ou action %d invalide", battery_idx, action);
             s_last_status.result = 1;
             notify_status();
             return 0;
         }
 
-        esp_err_t ret = bmu_protection_reset_switch_count(prot, battery_idx);
-        s_last_status.result = (ret == ESP_OK) ? 0 : 3;
-        ESP_LOGI(TAG, "Reset switch count bat[%d] -> %s", battery_idx,
+        esp_err_t ret = bmu_protection_request(prot, ACTIONS[action], battery_idx,
+                                               false, CTRL_CMD_TIMEOUT_MS);
+        s_last_status.result = (ret == ESP_OK) ? 0 : (ret == ESP_ERR_NOT_ALLOWED) ? 2 : 3;
+        ESP_LOGI(TAG, "Reset action %d bat[%d] -> %s", action, battery_idx,
                  ret == ESP_OK ? "OK" : esp_err_to_name(ret));
         notify_status();
         return 0;

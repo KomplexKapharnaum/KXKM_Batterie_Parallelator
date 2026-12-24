@@ -21,7 +21,6 @@
 #include "host/ble_gatt.h"
 #include "os/os_mbuf.h"
 
-#include "bmu_balancer.h"
 
 #if CONFIG_BMU_RINT_ENABLED
 #include "bmu_rint.h"
@@ -114,7 +113,8 @@ typedef struct __attribute__((packed)) {
 static ble_uuid128_t s_soh_result_uuid = BMU_BLE_UUID128_DECLARE(0x3A, 0x00);
 static uint16_t s_soh_val_handle;
 
-/* Balancer state 0x003B — 2 bytes per battery (flags + duty_pct) */
+/* Balancer state 0x003B — 2 bytes per battery (flags + duty_pct). Équilibreur
+ * retiré : valeur neutre, la caractéristique reste lue par l'application iOS. */
 typedef struct __attribute__((packed)) {
     uint8_t flags;      /* bit0=is_off, bit1=balancing */
     uint8_t duty_pct;   /* 0-100 */
@@ -171,11 +171,7 @@ static int bal_state_access_cb(uint16_t conn, uint16_t attr,
     if (nb > 32) nb = 32;
     os_mbuf_append(ctxt->om, &nb, 1);
     for (int i = 0; i < nb; i++) {
-        ble_balancer_char_t b;
-        b.flags = 0;
-        if (bmu_balancer_is_off((uint8_t)i)) b.flags |= 0x01;
-        if (bmu_balancer_get_duty_pct((uint8_t)i) < 100) b.flags |= 0x02;
-        b.duty_pct = (uint8_t)bmu_balancer_get_duty_pct((uint8_t)i);
+        const ble_balancer_char_t b = { .flags = 0, .duty_pct = 100 };
         os_mbuf_append(ctxt->om, &b, sizeof(b));
     }
     return 0;
@@ -239,11 +235,7 @@ static void notify_timer_cb(void *arg)
             uint8_t nb_bal = nb_ina > 32 ? 32 : nb_ina;
             os_mbuf_append(om_bal, &nb_bal, 1);
             for (int i = 0; i < nb_bal; i++) {
-                ble_balancer_char_t bl;
-                bl.flags = 0;
-                if (bmu_balancer_is_off((uint8_t)i)) bl.flags |= 0x01;
-                if (bmu_balancer_get_duty_pct((uint8_t)i) < 100) bl.flags |= 0x02;
-                bl.duty_pct = (uint8_t)bmu_balancer_get_duty_pct((uint8_t)i);
+                const ble_balancer_char_t bl = { .flags = 0, .duty_pct = 100 };
                 os_mbuf_append(om_bal, &bl, sizeof(bl));
             }
             ble_gatts_notify_custom(0xFFFF, s_bal_val_handle, om_bal);
@@ -340,18 +332,14 @@ static int rint_trigger_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     }
     os_mbuf_copydata(ctxt->om, 0, 1, &cmd);
 
-    if (cmd == 0xFF) {
-        esp_err_t rc = bmu_rint_measure_all(BMU_RINT_TRIGGER_ON_DEMAND);
-        if (rc != ESP_OK) {
-            ESP_LOGW(TAG, "rint_measure_all rc=%d", rc);
-        }
-    } else if (cmd < BMU_MAX_BATTERIES) {
-        esp_err_t rc = bmu_rint_measure(cmd, BMU_RINT_TRIGGER_ON_DEMAND);
-        if (rc != ESP_OK) {
-            ESP_LOGW(TAG, "rint_measure[%d] rc=%d", cmd, rc);
-        }
-    } else {
+    if (cmd != BMU_RINT_ALL && cmd >= BMU_MAX_BATTERIES) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    /* Mise en file : la mesure dure plus de 10 s, hors de la tâche NimBLE */
+    esp_err_t rc = bmu_rint_request(cmd);
+    if (rc != ESP_OK) {
+        ESP_LOGW(TAG, "rint_request[%d] rc=%d", cmd, rc);
+        return BLE_ATT_ERR_UNLIKELY;
     }
 
     return 0;

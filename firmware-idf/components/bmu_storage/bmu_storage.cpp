@@ -264,12 +264,17 @@ esp_err_t bmu_usb_msc_init(void) { return ESP_OK; }
 
 /* ── NVS ─────────────────────────────────────────────────────────────── */
 
+static bool s_nvs_erased = false;
+
+bool bmu_nvs_was_erased(void) { return s_nvs_erased; }
+
 esp_err_t bmu_nvs_init(void)
 {
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_LOGW(TAG_NVS, "NVS corrompu — effacement et ré-initialisation");
         ESP_ERROR_CHECK(nvs_flash_erase());
+        s_nvs_erased = true;
         ret = nvs_flash_init();
     }
     if (ret == ESP_OK) {

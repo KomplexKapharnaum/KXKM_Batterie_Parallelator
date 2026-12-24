@@ -29,6 +29,9 @@ static bmu_nav_state_t *s_nav_ref = NULL;
 static bmu_protection_ctx_t *s_prot = NULL;
 static bool s_switch_action = false;
 
+/* Attente du résultat d'une commande : deux cycles de protection et de la marge. */
+#define UI_CMD_TIMEOUT_MS 1000
+
 static void load_runtime_voltage_window(int32_t *min_mv_out, int32_t *max_mv_out)
 {
     uint16_t min_mv = BMU_MIN_VOLTAGE_MV;
@@ -99,9 +102,11 @@ static void switch_confirm_cb(lv_event_t *e)
 
     const char *txt = lv_label_get_text(lv_obj_get_child(btn, 0));
     if (txt && strcmp(txt, "Oui") == 0) {
-        bmu_protection_web_switch(s_prot, s_battery_idx, s_switch_action);
-        ESP_LOGI(TAG, "Switch bat[%d] -> %s (confirme)", s_battery_idx,
-                 s_switch_action ? "ON" : "OFF");
+        /* Exécutée par la tâche de protection */
+        esp_err_t ret = bmu_protection_request(s_prot, CMD_WEB_SWITCH, (uint8_t)s_battery_idx,
+                                               s_switch_action, UI_CMD_TIMEOUT_MS);
+        ESP_LOGI(TAG, "Switch bat[%d] -> %s : %s", s_battery_idx,
+                 s_switch_action ? "ON" : "OFF", esp_err_to_name(ret));
     }
     lv_msgbox_close(msgbox);
 }
@@ -183,8 +188,20 @@ static void reset_btn_cb(lv_event_t *e)
 {
     (void)e;
     if (s_ctx_ref == NULL) return;
-    ESP_LOGI(TAG, "Reset compteur BAT %d via display", s_battery_idx + 1);
-    bmu_protection_reset_switch_count(s_ctx_ref->prot, s_battery_idx);
+    /* Surcharge parc : le bouton acquitte le verrou unique du parc. */
+    if (bmu_protection_fleet_overload(s_ctx_ref->prot)) {
+        esp_err_t ack = bmu_protection_request(s_ctx_ref->prot, CMD_ACK_OVERLOAD,
+                                               (uint8_t)s_battery_idx, false, UI_CMD_TIMEOUT_MS);
+        ESP_LOGI(TAG, "Acquittement surcharge parc : %s", esp_err_to_name(ack));
+        return;
+    }
+    /* Sur une voie en ERROR, le bouton acquitte ; sinon il remet le compteur à
+     * zéro et lève LOCKED. La protection refuse si la cause est présente. */
+    const bool error = bmu_protection_get_state(s_ctx_ref->prot, s_battery_idx) == BMU_STATE_ERROR;
+    esp_err_t ret = bmu_protection_request(s_ctx_ref->prot, error ? CMD_ACK_ERROR : CMD_RESET,
+                                           (uint8_t)s_battery_idx, false, UI_CMD_TIMEOUT_MS);
+    ESP_LOGI(TAG, "%s BAT %d via display : %s", error ? "Acquittement" : "Reset compteur",
+             s_battery_idx + 1, esp_err_to_name(ret));
 }
 
 /* ── Set nav state (appele depuis bmu_display.cpp) ────────────────── */

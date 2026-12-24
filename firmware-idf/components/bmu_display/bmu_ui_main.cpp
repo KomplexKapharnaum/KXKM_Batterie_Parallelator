@@ -6,7 +6,6 @@
 #include "bmu_climate.h"
 #include "bmu_ble.h"
 #include "bmu_config.h"
-#include "bmu_balancer.h"
 #include "esp_log.h"
 #include <cstdio>
 
@@ -315,10 +314,6 @@ void bmu_ui_main_update(bmu_ui_ctx_t *ctx)
                    state == BMU_STATE_LOCKED) {
             col = UI_COLOR_ERR;
         } else {
-            col = UI_COLOR_WARN;
-        }
-        /* Indicateur balancing : orange si duty-cycled OFF */
-        if (bmu_balancer_is_off((uint8_t)i)) {
             col = UI_COLOR_WARN;
         }
         lv_obj_set_style_bg_color(s_bat_bars[i], col, LV_PART_INDICATOR);

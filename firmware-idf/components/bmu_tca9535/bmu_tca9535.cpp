@@ -362,8 +362,15 @@ static esp_err_t switch_battery_locked(bmu_tca9535_handle_t *handle,
         ret = tca9535_expect_reg8_locked(handle->dev, TCA9535_REG_OUTPUT_PORT0, desired_p0);
     }
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Erreur switch batterie ch%u @ 0x%02X : %s",
-                 channel, handle->addr, esp_err_to_name(ret));
+        /* Une ligne au premier échec ; la protection rappelle ensuite
+         * l'échec à intervalle espacé (carte retirée). */
+        if (!(handle->p0_unconfirmed & mask)) {
+            ESP_LOGE(TAG, "Erreur switch batterie ch%u @ 0x%02X : %s",
+                     channel, handle->addr, esp_err_to_name(ret));
+        } else {
+            ESP_LOGD(TAG, "Erreur switch batterie ch%u @ 0x%02X : %s",
+                     channel, handle->addr, esp_err_to_name(ret));
+        }
         handle->p0_unconfirmed |= mask;
         return ret;
     }
@@ -382,6 +389,47 @@ esp_err_t bmu_tca9535_switch_battery(bmu_tca9535_handle_t *handle,
     }
     if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
     esp_err_t ret = switch_battery_locked(handle, channel, on);
+    bmu_i2c_unlock();
+    return ret;
+}
+
+/** Appelant : verrou tenu. Mêmes règles que switch_battery_locked(). */
+static esp_err_t close_channels_locked(bmu_tca9535_handle_t *handle, uint8_t channels)
+{
+    if (handle->dev == NULL) return ESP_ERR_INVALID_STATE;
+
+    uint8_t mask = 0;
+    for (uint8_t ch = 0; ch < BMU_TCA_CHANNELS_PER_DEVICE; ch++) {
+        if (channels & (1u << ch)) mask |= (uint8_t)(1u << switch_bit(ch));
+    }
+    handle->p0_off_pending &= (uint8_t)~mask;
+    uint8_t desired_p0 = (uint8_t)(handle->out_p0 | mask);
+    desired_p0 &= (uint8_t)~handle->p0_off_pending;
+
+    esp_err_t ret = tca9535_write_reg8_locked(handle->dev,
+                                              TCA9535_REG_OUTPUT_PORT0, desired_p0);
+    if (ret == ESP_OK) {
+        ret = tca9535_expect_reg8_locked(handle->dev, TCA9535_REG_OUTPUT_PORT0, desired_p0);
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Erreur fermeture voies 0x%X @ 0x%02X : %s",
+                 channels, handle->addr, esp_err_to_name(ret));
+        handle->p0_unconfirmed |= mask;
+        return ret;
+    }
+    handle->out_p0 = desired_p0;
+    handle->p0_unconfirmed = 0;
+    handle->p0_off_pending = 0;
+    return ESP_OK;
+}
+
+esp_err_t bmu_tca9535_close_channels(bmu_tca9535_handle_t *handle, uint8_t channels)
+{
+    if (handle == NULL || channels == 0 || channels >= (1u << BMU_TCA_CHANNELS_PER_DEVICE)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
+    esp_err_t ret = close_channels_locked(handle, channels);
     bmu_i2c_unlock();
     return ret;
 }

@@ -79,6 +79,8 @@ typedef struct {
     uint16_t cycle_count;
     uint8_t  nb_batteries;
     bool     topology_ok;
+    bool     fleet_overload; /**< Surcharge parc : tout est ouvert */
+    bool     store_ok;   /**< Faux : mémoire des verrous perdue, rien ne ferme */
 
     struct {
         float               voltage_mv;
@@ -86,7 +88,8 @@ typedef struct {
         bmu_battery_state_t state;
         uint8_t             health_score;
         uint8_t             nb_switches;
-        bool                balancer_active;
+        bool                balancer_active; /**< Neutre : équilibreur retiré */
+        bool                off_unconfirmed; /**< Ouverture non confirmée */
     } battery[BMU_MAX_BATTERIES];
 
     float fleet_max_mv;
@@ -96,23 +99,30 @@ typedef struct {
 // ── Command types (cmd queue → protection) ──
 typedef enum {
     CMD_TOPOLOGY_CHANGED,
-    CMD_BALANCE_REQUEST,
     CMD_WEB_SWITCH,
     CMD_CONFIG_UPDATE,
     CMD_BUS_RECOVERY,
+    CMD_RESET,
+    CMD_ACK_ERROR,
+    CMD_RINT_OPEN,
+    CMD_RINT_CLOSE,
+    CMD_RINT_ABORT,
+    CMD_UNLOCK_ALL,             /**< Levée de tous les LOCKED sans cause */
+    CMD_CONFIRM_BOARD_REMOVED,  /**< La carte de la voie désignée est retirée */
+    CMD_RESET_STORE,            /**< Mémoire des verrous illisible ou perdue */
+    CMD_ACK_OVERLOAD,           /**< Acquittement surcharge parc (écran) */
 } bmu_cmd_type_t;
 
 typedef struct {
     bmu_cmd_type_t type;
+    uint32_t ticket; /**< 0 : aucun résultat attendu */
+    int64_t deadline_ms; /**< Périmée après (sauf OFF) ; 0 : sans échéance */
     union {
         struct {
             uint8_t nb_ina;
             uint8_t nb_tca;
         } topology;
-        struct {
-            uint8_t battery_idx;
-            bool    on;
-        } balance_req;
+        /* Toutes les commandes portant sur une voie */
         struct {
             uint8_t battery_idx;
             bool    on;

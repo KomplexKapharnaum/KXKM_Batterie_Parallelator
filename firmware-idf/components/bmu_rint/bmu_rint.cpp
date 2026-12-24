@@ -19,12 +19,12 @@
 #include "bmu_rint.h"
 #include "bmu_protection.h"
 #include "bmu_ina237.h"
-#include "bmu_tca9535.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include <cmath>
 #include <cstring>
 
@@ -44,14 +44,20 @@ static SemaphoreHandle_t     s_mutex         = NULL;   /* protection cache */
 static SemaphoreHandle_t     s_measure_mutex = NULL;   /* exclusion mesure active */
 static volatile bool         s_measuring     = false;
 static TaskHandle_t          s_task_handle   = NULL;
+static QueueHandle_t         s_requests      = NULL;   /* demandes en file */
+static bool                  s_busy          = false;  /* demandée ou en cours */
+
+/* Attente du résultat d'une commande de protection (cycle de 200 ms). */
+#define RINT_CMD_TIMEOUT_MS   2000
+/* Refermeture : le délai de reconnexion, plus une marge. */
+#define RINT_CLOSE_WAIT_MS    (BMU_RECONNECT_DELAY_MS + 5000)
+#define RINT_CLOSE_RETRY_MS   500
 
 /**
  * @brief Injecte le contexte protection utilisé par toutes les mesures.
  *
  * Doit être appelée par main.cpp après bmu_protection_init() et avant
- * bmu_rint_measure() ou bmu_rint_start_periodic().
- *
- * Note : non déclarée dans le .h public car interne à l'intégration main.
+ * bmu_rint_init().
  */
 extern "C" void bmu_rint_set_ctx(bmu_protection_ctx_t *ctx)
 {
@@ -199,6 +205,23 @@ static bmu_rint_result_t compute_result(float v_load, float i_load,
     return res;
 }
 
+/* Redemande la refermeture tant que la protection fait attendre (délai de
+ * reconnexion), puis abandonne : la reconnexion automatique prend le relais. */
+static esp_err_t close_after_measure(uint8_t idx)
+{
+    esp_err_t ret = ESP_ERR_NOT_FINISHED;
+    for (int waited = 0; waited <= RINT_CLOSE_WAIT_MS; waited += RINT_CLOSE_RETRY_MS) {
+        ret = bmu_protection_request(s_prot, CMD_RINT_CLOSE, idx, true, RINT_CMD_TIMEOUT_MS);
+        if (ret != ESP_ERR_NOT_FINISHED) break;
+        vTaskDelay(pdMS_TO_TICKS(RINT_CLOSE_RETRY_MS));
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Bat %d non refermée par la mesure (%s)", idx, esp_err_to_name(ret));
+        bmu_protection_post(s_prot, CMD_RINT_ABORT, idx, false, NULL);
+    }
+    return ret;
+}
+
 /* ═══════════════════════════════════════════════════════════════════════
  * API publique
  * ═══════════════════════════════════════════════════════════════════════ */
@@ -226,6 +249,10 @@ esp_err_t bmu_rint_init(void)
     memset(s_cache, 0, sizeof(s_cache));
     s_measuring    = false;
     s_task_handle  = NULL;
+    s_busy         = false;
+
+    s_requests = xQueueCreate(1, sizeof(uint8_t));
+    if (s_requests == NULL) return ESP_ERR_NO_MEM;
 
     ESP_LOGI(TAG, "R_int init OK");
     return ESP_OK;
@@ -247,9 +274,7 @@ esp_err_t bmu_rint_measure(uint8_t battery_idx, bmu_rint_trigger_t trigger)
     }
     s_measuring = true;
 
-    uint8_t tca_idx = battery_idx / 4;
-    uint8_t channel = battery_idx % 4;
-    bool    switched_off = false;
+    bool    open_requested = false;
     esp_err_t result_err = ESP_OK;
     float v1 = 0.0f, i1 = 0.0f;
     float v2 = 0.0f, v3 = 0.0f, dummy = 0.0f;
@@ -268,14 +293,13 @@ esp_err_t bmu_rint_measure(uint8_t battery_idx, bmu_rint_trigger_t trigger)
     }
     ts = now_ms();
 
-    /* ── Étape 2 : switch OFF ─────────────────────────────────────────── */
-    /* Avant l'ordre : un OFF non confirmé doit aussi être suivi du ON de
-     * cleanup, sinon la voie finit ouverte mais affichée connectée. */
-    switched_off = true;
-    ret = bmu_tca9535_switch_battery(&s_prot->tca_devices[tca_idx], channel, false);
+    /* ── Étape 2 : ouverture demandée à la protection ─────────────────── */
+    /* Même refusée ou sans réponse, elle est suivie d'une demande de
+     * refermeture : la commande a pu être exécutée. */
+    open_requested = true;
+    ret = bmu_protection_request(s_prot, CMD_RINT_OPEN, battery_idx, false, RINT_CMD_TIMEOUT_MS);
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Bat %d : erreur switch OFF (%s)",
-                 battery_idx, esp_err_to_name(ret));
+        ESP_LOGW(TAG, "Bat %d : ouverture refusée (%s)", battery_idx, esp_err_to_name(ret));
         result_err = ret;
         goto cleanup;
     }
@@ -321,13 +345,6 @@ esp_err_t bmu_rint_measure(uint8_t battery_idx, bmu_rint_trigger_t trigger)
         goto cleanup;
     }
 
-    /* ── Étape 5 : switch ON (chemin nominal) ───────────────────────── */
-    /* Jamais refermer une voie coupée entre-temps (protection, hotplug) */
-    if (bmu_protection_may_close(s_prot, battery_idx)) {
-        bmu_tca9535_switch_battery(&s_prot->tca_devices[tca_idx], channel, true);
-    }
-    switched_off = false;
-
     /* ── Calcul et mise en cache ─────────────────────────────────────── */
     result = compute_result(v1, i1, v2, v3, ts);
 
@@ -342,9 +359,10 @@ esp_err_t bmu_rint_measure(uint8_t battery_idx, bmu_rint_trigger_t trigger)
     result_err = result.valid ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 
 cleanup:
-    /* Remet la batterie en ligne si elle a été déconnectée pendant la mesure */
-    if (switched_off && bmu_protection_may_close(s_prot, battery_idx)) {
-        bmu_tca9535_switch_battery(&s_prot->tca_devices[tca_idx], channel, true);
+    /* Refermeture demandée à la protection, qui applique ses conditions */
+    if (open_requested) {
+        ret = close_after_measure(battery_idx);
+        if (ret != ESP_OK && result_err == ESP_OK) result_err = ret;
     }
     s_measuring = false;
     xSemaphoreGive(s_measure_mutex);
@@ -396,114 +414,49 @@ bmu_rint_result_t bmu_rint_get_cached(uint8_t battery_idx)
     return result;
 }
 
-void bmu_rint_on_disconnect(uint8_t battery_idx, float v_before_mv, float i_before_a)
+/* ── Demandes et tâche ─────────────────────────────────────────────── */
+
+esp_err_t bmu_rint_request(uint8_t battery_idx)
 {
-    /* Mesure opportuniste : la batterie vient d'être déconnectée par la protection.
-     * On ne la reconnecte pas — on lit simplement V2 et V3 aux délais attendus. */
-
-    if (s_prot == NULL || battery_idx >= s_prot->nb_ina) {
-        return;
+    if (s_requests == NULL) return ESP_ERR_INVALID_STATE;
+    if (battery_idx != BMU_RINT_ALL && battery_idx >= BMU_MAX_BATTERIES) return ESP_ERR_INVALID_ARG;
+    if (__atomic_exchange_n(&s_busy, true, __ATOMIC_SEQ_CST)) return ESP_ERR_INVALID_STATE;
+    if (xQueueSend(s_requests, &battery_idx, 0) != pdTRUE) {
+        __atomic_store_n(&s_busy, false, __ATOMIC_SEQ_CST);
+        return ESP_ERR_INVALID_STATE;
     }
-
-    const float i_min_a = CONFIG_BMU_RINT_MIN_CURRENT_MA / 1000.0f;
-    if (v_before_mv < BMU_MIN_VOLTAGE_MV || fabsf(i_before_a) < i_min_a) {
-        ESP_LOGD(TAG, "Bat %d opportuniste : skip (V=%.0f mV I=%.3f A)",
-                 battery_idx, v_before_mv, i_before_a);
-        return;
-    }
-
-    /* Acquisition non-bloquante : si une mesure active est déjà en cours, on abandonne */
-    if (s_measure_mutex == NULL) return;
-    if (xSemaphoreTake(s_measure_mutex, 0) != pdTRUE) {
-        ESP_LOGD(TAG, "Bat %d opportuniste : mesure active deja en cours", battery_idx);
-        return;
-    }
-    s_measuring = true;
-
-    ESP_LOGI(TAG, "Bat %d : mesure opportuniste (V_before=%.0f mV, I=%.3f A)",
-             battery_idx, v_before_mv, i_before_a);
-
-    int64_t ts = now_ms();
-    float v2 = 0.0f, v3 = 0.0f, dummy = 0.0f;
-    esp_err_t ret;
-
-    /* Attente → V2 ohmique */
-    vTaskDelay(pdMS_TO_TICKS(CONFIG_BMU_RINT_PULSE_FAST_MS));
-
-    ret = bmu_ina237_read_voltage_current(
-        &s_prot->ina_devices[battery_idx], &v2, &dummy);
-    if (ret != ESP_OK) {
-        ESP_LOGD(TAG, "Bat %d opportuniste : erreur V2", battery_idx);
-        goto cleanup;
-    }
-
-    /* Attente complémentaire → V3 totale */
-    {
-        int rest_ms = CONFIG_BMU_RINT_PULSE_TOTAL_MS - CONFIG_BMU_RINT_PULSE_FAST_MS;
-        if (rest_ms > 0) {
-            vTaskDelay(pdMS_TO_TICKS(rest_ms));
-        }
-    }
-
-    ret = bmu_ina237_read_voltage_current(
-        &s_prot->ina_devices[battery_idx], &v3, &dummy);
-    if (ret != ESP_OK) {
-        ESP_LOGD(TAG, "Bat %d opportuniste : erreur V3", battery_idx);
-        goto cleanup;
-    }
-
-    {
-        bmu_rint_result_t result = compute_result(v_before_mv, i_before_a, v2, v3, ts);
-
-        if (s_mutex != NULL && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            s_cache[battery_idx] = result;
-            xSemaphoreGive(s_mutex);
-        }
-
-        rint_output_route(battery_idx, BMU_RINT_TRIGGER_OPPORTUNISTIC, &result);
-    }
-
-cleanup:
-    s_measuring = false;
-    xSemaphoreGive(s_measure_mutex);
-}
-
-/* ── Tâche périodique ─────────────────────────────────────────────────── */
-static void rint_periodic_task(void *pv)
-{
-    /* Attente initiale de 2 minutes au boot */
-    vTaskDelay(pdMS_TO_TICKS(2UL * 60UL * 1000UL));
-
-    for (;;) {
-        ESP_LOGI(TAG, "Mesure périodique R_int");
-        bmu_rint_measure_all(BMU_RINT_TRIGGER_PERIODIC);
-
-        /* Pause jusqu'à la prochaine mesure */
-        vTaskDelay(pdMS_TO_TICKS((uint32_t)CONFIG_BMU_RINT_PERIOD_MIN * 60UL * 1000UL));
-    }
-}
-
-esp_err_t bmu_rint_start_periodic(void)
-{
-#ifndef CONFIG_BMU_RINT_PERIODIC_ENABLED
-    ESP_LOGI(TAG, "Mesure périodique désactivée (Kconfig)");
     return ESP_OK;
-#endif
+}
 
-    if (s_task_handle != NULL) {
-        ESP_LOGW(TAG, "Tâche périodique déjà démarrée");
-        return ESP_OK;
+esp_err_t bmu_rint_task_step(TickType_t wait)
+{
+    uint8_t idx = 0;
+    if (s_requests == NULL || xQueueReceive(s_requests, &idx, wait) != pdTRUE) {
+        return ESP_ERR_NOT_FOUND;
     }
+    const esp_err_t ret = idx == BMU_RINT_ALL
+                              ? bmu_rint_measure_all(BMU_RINT_TRIGGER_ON_DEMAND)
+                              : bmu_rint_measure(idx, BMU_RINT_TRIGGER_ON_DEMAND);
+    __atomic_store_n(&s_busy, false, __ATOMIC_SEQ_CST);
+    return ret;
+}
 
-    BaseType_t ok = xTaskCreate(rint_periodic_task, "rint_periodic",
-                                CONFIG_BMU_RINT_TASK_STACK, NULL,
+static void rint_task(void *pv)
+{
+    (void)pv;
+    for (;;) {
+        bmu_rint_task_step(portMAX_DELAY);
+    }
+}
+
+esp_err_t bmu_rint_start_task(void)
+{
+    if (s_task_handle != NULL) return ESP_OK;
+    BaseType_t ok = xTaskCreate(rint_task, "rint", CONFIG_BMU_RINT_TASK_STACK, NULL,
                                 CONFIG_BMU_RINT_TASK_PRIORITY, &s_task_handle);
     if (ok != pdPASS) {
-        ESP_LOGE(TAG, "Échec création tâche périodique");
+        ESP_LOGE(TAG, "Échec création tâche R_int");
         return ESP_ERR_NO_MEM;
     }
-
-    ESP_LOGI(TAG, "Tâche périodique R_int démarrée (période %d min)",
-             CONFIG_BMU_RINT_PERIOD_MIN);
     return ESP_OK;
 }

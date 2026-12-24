@@ -17,13 +17,14 @@
  */
 #include "unity.h"
 #include "bmu_protection.h"
-#include "bmu_balancer.h"
+#include "bmu_protection_store.h"
 #include "bmu_i2c.h"
 #include "bmu_rint.h"
 #include "bmu_battery_manager.h"
 #include "bmu_i2c_hotplug.h"
 #include "bmu_climate.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include <cmath>
 #include <cstring>
 
@@ -156,8 +157,25 @@ static uint8_t driven_high(const fake_tca_t *e)
 {
     return e->reg[TCA9535_REG_OUTPUT_PORT0] & (uint8_t)~e->reg[TCA9535_REG_CONFIG_PORT0] & 0x0F;
 }
+static double fleet_load_a; /* 0 : courants fixés voie par voie */
+static int delay_calls;
+static int close_writes, first_close_delay, last_close_delay;
+static int64_t fake_us;
+static int write_cost_us;              /* durée simulée d'une écriture TCA */
+static int tx_attempts[NB_TCA_ADDR];
+static int open_order[64], nb_opened;  /* voies dans l'ordre d'ouverture */
+static int first_open_delay, last_open_delay;
+static int led_while_closed;           /* écritures LED avec une voie fermée */
+static void after_outputs_change(int b, uint8_t before);
 static esp_err_t tca_write(int b, const uint8_t *tx, size_t len)
 {
+    tx_attempts[b]++;
+    fake_us += write_cost_us;
+    if (tx[0] == TCA9535_REG_OUTPUT_PORT1) {
+        for (int k = 0; k < NB_TCA_ADDR; k++) {
+            if (driven_high(&expanders[k])) { led_while_closed++; break; }
+        }
+    }
     fake_tca_t &expander_b = expanders[b];
     if (!tca_on_bus[b]) return ESP_FAIL;
     if (tx[0] == TCA9535_REG_OUTPUT_PORT0) expander_b.writes++;
@@ -166,7 +184,13 @@ static esp_err_t tca_write(int b, const uint8_t *tx, size_t len)
         return ESP_FAIL;
     }
     if (expander_b.lost_writes > 0) { expander_b.lost_writes--; return ESP_OK; }
+    const uint8_t before = driven_high(&expander_b);
     for (size_t k = 1; k < len; k++) expander_b.reg[(tx[0] + k - 1) & 7] = tx[k];
+    if (driven_high(&expander_b) & (uint8_t)~before) {
+        if (close_writes++ == 0) first_close_delay = delay_calls;
+        last_close_delay = delay_calls;
+    }
+    after_outputs_change(b, before);
     if (tx[0] == TCA9535_REG_CONFIG_PORT0 && driven_high(&expander_b)) expander_b.glitches++;
     if (expander_b.late_errors > 0) { expander_b.late_errors--; return ESP_FAIL; }
     return ESP_OK;
@@ -264,8 +288,7 @@ esp_err_t i2c_master_bus_reset(i2c_master_bus_handle_t)
 }
 
 /* ── Stubs des autres composants ───────────────────────────────────── */
-bool bmu_balancer_is_off(uint8_t) { return false; }
-/* Sortie de R_int (MQTT, écran) : sans effet ici. */
+/* Sortie de R_int (journal, NVS) : sans effet ici. */
 extern "C" void rint_output_route(uint8_t, bmu_rint_trigger_t, const bmu_rint_result_t *) {}
 
 /* Bus bit-bang : les mêmes puces simulées. */
@@ -291,13 +314,91 @@ static bool mosfet_on(int idx)
     return (driven_high(&expanders[idx / 4]) >> (3 - idx % 4)) & 1;
 }
 
-static int64_t fake_us;
 int64_t esp_timer_get_time(void) { return fake_us; }
+
+/* Attente FreeRTOS : un test peut y faire tourner « l'autre tâche ». */
+static void (*delay_hook)(TickType_t);
+void vTaskDelay(TickType_t t)
+{
+    static bool inside;
+    delay_calls++;
+    if (delay_hook == NULL || inside) return;
+    inside = true;
+    delay_hook(t);
+    inside = false;
+}
+
+/* ── NVS simulée : un seul blob, conservé à travers les « redémarrages » ─ */
+static unsigned char nvs_blob[256];
+static size_t nvs_len;
+static bool nvs_unreadable, nvs_write_fails, nvs_ns_exists;
+static int nvs_writes, nvs_attempts;
+static void (*nvs_write_hook)(void);
+static void nvs_reset(void)
+{
+    nvs_len = 0;
+    nvs_writes = nvs_attempts = 0;
+    nvs_ns_exists = false;
+    nvs_unreadable = nvs_write_fails = false;
+    nvs_write_hook = NULL;
+}
+esp_err_t nvs_open(const char *, nvs_open_mode_t mode, nvs_handle_t *out)
+{
+    if (nvs_unreadable) return ESP_FAIL;
+    /* comme IDF : l'espace de noms survit à la perte d'une clé */
+    if (mode == NVS_READONLY && !nvs_ns_exists) return ESP_ERR_NVS_NOT_FOUND;
+    nvs_ns_exists = true;
+    *out = 1;
+    return ESP_OK;
+}
+esp_err_t nvs_get_blob(nvs_handle_t, const char *, void *out, size_t *len)
+{
+    if (nvs_len == 0) return ESP_ERR_NVS_NOT_FOUND;
+    if (*len < nvs_len) return ESP_FAIL;
+    memcpy(out, nvs_blob, nvs_len);
+    *len = nvs_len;
+    return ESP_OK;
+}
+esp_err_t nvs_set_blob(nvs_handle_t, const char *, const void *value, size_t len)
+{
+    nvs_attempts++;
+    if (nvs_write_fails || len > sizeof(nvs_blob)) return ESP_FAIL;
+    if (nvs_write_hook) nvs_write_hook();
+    memcpy(nvs_blob, value, len);
+    nvs_len = len;
+    nvs_writes++;
+    return ESP_OK;
+}
+esp_err_t nvs_commit(nvs_handle_t) { return ESP_OK; }
+void nvs_close(nvs_handle_t) {}
+
+/* À chaque ouverture : ordre noté, et le courant de parc se reporte aussitôt sur
+ * les voies restantes. La voie ouverte garde sa dernière conversion (registre
+ * INA237) jusqu'au cycle suivant. */
+static void after_outputs_change(int b, uint8_t before)
+{
+    const uint8_t opened = before & (uint8_t)~driven_high(&expanders[b]);
+    if (!opened) return;
+    for (int ch = 0; ch < 4; ch++) {
+        if ((opened >> (3 - ch)) & 1) {
+            if (nb_opened == 0) first_open_delay = delay_calls;
+            last_open_delay = delay_calls;
+            if (nb_opened < 64) open_order[nb_opened++] = 4 * b + ch;
+        }
+    }
+    if (fleet_load_a == 0.0) return;
+    int n = 0;
+    for (int i = 0; i < NB_CHIP; i++) n += mosfet_on(i);
+    for (int i = 0; i < NB_CHIP; i++) if (mosfet_on(i)) chip[i].current_a = fleet_load_a / n;
+}
 
 /* ── Montage ───────────────────────────────────────────────────────── */
 static bmu_ina237_t ina[INA237_MAX_DEVICES];
 static bmu_tca9535_handle_t tca[1];
 static bmu_protection_ctx_t prot;
+
+/* Au démarrage, le délai de reconnexion est armé sur toutes les voies. */
+static void wait_boot_delay(void) { fake_us += (BMU_RECONNECT_DELAY_MS + 1000) * 1000LL; }
 
 static void boot(void)
 {
@@ -309,6 +410,7 @@ static void boot(void)
     tca[0].dev = &expander;
     tca[0].addr = 0x20;
     TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_init(&prot, ina, nb, tca, 1));
+    wait_boot_delay();
 }
 
 void setUp(void)
@@ -318,6 +420,12 @@ void setUp(void)
     tca_on_bus[0] = true;
     fake_us = 0;
     preempt_hook = NULL;
+    delay_hook = NULL;
+    delay_calls = close_writes = 0;
+    fleet_load_a = 0.0;
+    write_cost_us = nb_opened = led_while_closed = 0;
+    memset(tx_attempts, 0, sizeof(tx_attempts));
+    nvs_reset();
     i2c_mutex->held = false;
     double_takes = bus_resets = unlocked_resets = 0;
     min_timeout_ms = 1000;
@@ -340,7 +448,7 @@ void tearDown(void)
 
 static bmu_battery_state_t cycle(void)
 {
-    bmu_protection_check_battery_ex(&prot, 0, 27000.0f);
+    bmu_protection_run_cycle(&prot);
     return bmu_protection_get_state(&prot, 0);
 }
 
@@ -534,7 +642,6 @@ void test_web_off_nack_is_retried(void)
     expander.nack_writes = 1;
     TEST_ASSERT_NOT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 0, false));
     TEST_ASSERT_TRUE(mosfet_on(0));
-    prot.reconnect_time_ms[0] = 0;
     TEST_ASSERT_EQUAL(BMU_STATE_DISCONNECTED, bmu_protection_get_state(&prot, 0));
     cycle();
     TEST_ASSERT_FALSE(mosfet_on(0));
@@ -675,6 +782,7 @@ static void start2(void)
     bmu_protection_place_by_address(ina2, &nb_ina2, tca2, &nb_tca2);
     topo_ok2 = bmu_protection_topology_complete(ina2, nb_ina2, tca2, nb_tca2);
     TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_init(&prot, ina2, nb_ina2, tca2, nb_tca2));
+    wait_boot_delay();
     bmu_battery_manager_init(&mgr2, ina2, nb_ina2);
     bmu_hotplug_cfg_t cfg = {};
     cfg.bus = &prot; /* non nul, inutilisé par le modèle */
@@ -690,10 +798,7 @@ static void start2(void)
 
 static void run_cycles(int n)
 {
-    for (int k = 0; k < n; k++) {
-        const float fleet = bmu_protection_compute_fleet_max(&prot);
-        for (int i = 0; i < prot.nb_ina; i++) bmu_protection_check_battery_ex(&prot, i, fleet);
-    }
+    for (int k = 0; k < n; k++) bmu_protection_run_cycle(&prot);
 }
 static void later(void) { fake_us += (BMU_RECONNECT_DELAY_MS + 1000) * 1000LL; }
 static void scans(int n) { for (int k = 0; k < n; k++) bmu_hotplug_scan_once(); }
@@ -709,7 +814,7 @@ static void connected2(void)
 {
     boot2();
     start2();
-    run_cycles(2);
+    run_cycles(NB_CHIP + 1); /* une fermeture par cycle */
     expect_on_mask(0xFF);
 }
 
@@ -869,7 +974,7 @@ void test_lost_expander_is_cut_retried_and_reinitialised(void)
     TEST_ASSERT_FALSE(tca2[1].lost);
     TEST_ASSERT_TRUE(topo_ok2);
     later();
-    run_cycles(2);
+    run_cycles(NB_CHIP + 1); /* une fermeture par cycle */
     expect_on_mask(0xFF);
 }
 
@@ -920,9 +1025,16 @@ void test_whole_board_return_leaves_other_board_alone(void)
     scans(3);
     later();
     run_cycles(2);
-    /* le retrait est posé : la carte 1 est connectée avant le retour */
+    /* La carte 1 est coupée à son tour : les MOSFET de la carte perdue sont
+     * peut-être passants et plus rien ne donne la tension du bus. */
     for (int i = 0; i < NB_BAT; i++) { prot.nb_switch[i] = 0; prot.battery_state[i] = BMU_STATE_DISCONNECTED; }
-    run_cycles(2);
+    run_cycles(1); /* coupure, d'où part le délai */
+    later();
+    run_cycles(NB_BAT);
+    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_FALSE(mosfet_on(i));
+    /* carte retirée confirmée : la carte 1 repart avant le retour */
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_confirm_board_removed(&prot, NB_BAT));
+    run_cycles(NB_BAT);
     for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_TRUE(mosfet_on(i));
     later();
     board1_cut = board2_closed_early = false;
@@ -933,7 +1045,8 @@ void test_whole_board_return_leaves_other_board_alone(void)
     TEST_ASSERT_TRUE(topo_ok2);
     expect_board1_untouched();
     TEST_ASSERT_FALSE_MESSAGE(board2_closed_early, "carte incomplète avec une voie fermée");
-    run_cycles(2);
+    later(); /* l'OFF de la carte revenue n'est confirmé que maintenant */
+    run_cycles(NB_BAT + 1);
     expect_on_mask(0xFF);
 }
 
@@ -1205,7 +1318,7 @@ void test_tca_reset_in_service_is_held_then_restored(void)
     run_cycles(2);
     expect_on_mask(0x0F);
     scans(1);
-    run_cycles(2);
+    run_cycles(NB_BAT + 1);
     expect_on_mask(0xFF);
 }
 
@@ -1320,17 +1433,37 @@ void test_unconfirmed_output_is_not_a_mismatch(void)
 
 /* ── R_int : OFF non confirmé ──────────────────────────────────────── */
 
+/* La tâche de protection tourne pendant les attentes de R_int ; la batterie 0
+ * remonte de 100 mV quand elle est ouverte. */
+static bool rint_saw_open;
+static void protection_during_rint(TickType_t t)
+{
+    fake_us += (int64_t)t * 10000;
+    bmu_protection_run_cycle(&prot);
+    const bool closed = mosfet_on(0);
+    if (!closed) rint_saw_open = true;
+    chip[0].bus_v = closed ? 27.0 : 27.1;
+}
+
 static void rint_ready(void)
 {
     connected2();
+    bmu_protection_queues_t q = {};
+    q.q_cmd = xQueueCreate(8, sizeof(bmu_cmd_t));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_set_queues(&prot, &q));
+    delay_hook = protection_during_rint;
     bmu_rint_set_ctx(&prot);
     TEST_ASSERT_EQUAL(ESP_OK, bmu_rint_init());
+    chip[0].current_a = 1.0;
+    rint_saw_open = false;
 }
 
 /* Après la mesure, la commande d'une autre voie ne doit pas ouvrir la voie 0. */
-static void expect_still_closed_after_rint(void)
+static void expect_still_closed_after_rint(esp_err_t expected)
 {
-    bmu_rint_measure(0, BMU_RINT_TRIGGER_ON_DEMAND);
+    TEST_ASSERT_EQUAL(expected, bmu_rint_measure(0, BMU_RINT_TRIGGER_ON_DEMAND));
+    delay_hook = NULL;
+    run_cycles(1);
     TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca2[0], 1, false));
     TEST_ASSERT_TRUE_MESSAGE(mosfet_on(0), "voie ouverte mais toujours CONNECTED");
     TEST_ASSERT_EQUAL(BMU_STATE_CONNECTED, bmu_protection_get_state(&prot, 0));
@@ -1339,18 +1472,22 @@ void test_rint_nacked_off_leaves_channel_closed(void)
 {
     rint_ready();
     expanders[0].nack_writes = 1;
-    expect_still_closed_after_rint();
+    const int before = expanders[0].writes;
+    expect_still_closed_after_rint(ESP_FAIL);
+    TEST_ASSERT_TRUE_MESSAGE(expanders[0].writes > before, "aucun ordre envoyé");
 }
 void test_rint_unacknowledged_off_leaves_channel_closed(void)
 {
     rint_ready();
     expanders[0].late_errors = 1;
-    expect_still_closed_after_rint();
+    expect_still_closed_after_rint(ESP_FAIL);
+    TEST_ASSERT_TRUE_MESSAGE(rint_saw_open, "la voie n'a jamais été ouverte");
 }
 void test_rint_normal_measure_recloses(void)
 {
     rint_ready();
-    expect_still_closed_after_rint();
+    expect_still_closed_after_rint(ESP_OK);
+    TEST_ASSERT_TRUE_MESSAGE(rint_saw_open, "la voie n'a jamais été ouverte");
 }
 void test_rint_never_recloses_a_held_channel(void)
 {
@@ -1391,6 +1528,8 @@ void test_blind_off_retry_is_bounded(void)
     TEST_ASSERT_EQUAL(0, bmu_tca9535_blind_all_off_retry(NULL));
     TEST_ASSERT_EQUAL(3, expander.writes);
 }
+
+#include "test_protection_logique.inc"
 
 int main(void)
 {
@@ -1483,5 +1622,6 @@ int main(void)
     RUN_TEST(test_blind_off_retries_until_a_board_answers);
     RUN_TEST(test_blind_off_answering_board_gets_one_pass);
     RUN_TEST(test_blind_off_retry_is_bounded);
+    run_logic_tests();
     return UNITY_END();
 }

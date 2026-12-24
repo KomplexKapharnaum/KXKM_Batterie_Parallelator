@@ -14,7 +14,28 @@ menu "BMU Protection Config"
 
     config BMU_VOLTAGE_DIFF_MV
         int "Tolerance desequilibre (mV)"
+        default 500
+        help
+            Ecart admis pour fermer une voie (largeur du groupe ferme en bloc,
+            ecart avec le bus estime). 500 mV en attendant une mesure de la
+            resistance des voies.
+
+    config BMU_IMBALANCE_CUT_MV
+        int "Desequilibre coupant une voie en service (mV)"
         default 1000
+        help
+            Une voie connectee restee sous la plus haute de plus de cet ecart
+            pendant 3 cycles est coupee. Distinct de la tolerance de fermeture :
+            la chute de tension sous charge depend d'une resistance de voie non
+            mesuree.
+
+    config BMU_DOWNSTREAM_RESISTANCE_MOHM
+        int "Resistance aval du point de mesure (mohm)"
+        default 2
+        help
+            Sert a estimer la tension du bus : V mesuree - I x R. 2 mohm est le
+            shunt, seule valeur etablie au schema ; a recaler sur une mesure de
+            banc (MOSFET, pistes, cablage).
 
     config BMU_RECONNECT_DELAY_MS
         int "Delai reconnexion (ms)"
@@ -23,6 +44,20 @@ menu "BMU Protection Config"
     config BMU_NB_SWITCH_MAX
         int "Coupures max avant verrouillage"
         default 5
+
+    config BMU_SWITCH_COUNT_RESET_S
+        int "Stabilite avant remise a zero du compteur (s)"
+        default 3600
+        help
+            Une voie restee connectee sans coupure pendant cette duree
+            repart avec un compteur de reconnexions a zero.
+
+    config BMU_OVERLOAD_REPEAT_S
+        int "Seconde surcharge non confirmee qui verrouille le parc (s)"
+        default 60
+        help
+            Deux surcharges parc non confirmees par la relecture a moins de
+            cette duree d'ecart posent le verrou de parc.
 
     config BMU_OVERCURRENT_FACTOR
         int "Facteur surcourant critique (x1000)"

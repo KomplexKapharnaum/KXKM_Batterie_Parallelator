@@ -1,24 +1,15 @@
 /**
  * @file bmu_rint_output.cpp
- * @brief Routage de sortie des mesures R_int — MQTT, NVS, formatage.
+ * @brief Routage de sortie des mesures R_int — journal et NVS.
  *
  * Fonctions publiques (linkées depuis bmu_rint.cpp) :
  *   rint_output_route()       — point d'entrée principal
  *   bmu_rint_nvs_load_cache() — chargement NVS au boot
  *
- * Format InfluxDB line protocol :
- *   rint,battery=<N>,trigger=<str> r_ohmic_mohm=<f>,... <timestamp_ms>
- *
- * Format JSON :
- *   {"index":<N>,"r_ohmic_mohm":<f>,...,"valid":<b>}
- *
  * NVS namespace "bmu_rint", clés "rint_0".."rint_N" (blob bmu_rint_result_t).
- *
- * MQTT topic : bmu/rint/<idx>, payload InfluxDB line format.
  */
 
 #include "bmu_rint.h"
-#include "bmu_mqtt.h"
 #include "esp_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -37,90 +28,9 @@ static const char *TAG = "RINT_OUT";
 static const char *trigger_str(bmu_rint_trigger_t t)
 {
     switch (t) {
-        case BMU_RINT_TRIGGER_OPPORTUNISTIC: return "opportunistic";
-        case BMU_RINT_TRIGGER_PERIODIC:      return "periodic";
         case BMU_RINT_TRIGGER_ON_DEMAND:     return "on_demand";
         default:                             return "unknown";
     }
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════
- * Formatage
- * ═══════════════════════════════════════════════════════════════════════════ */
-
-/**
- * @brief Formate une mesure en InfluxDB line protocol.
- *
- * Format : rint,battery=N,trigger=T r_ohmic_mohm=F,r_total_mohm=F,
- *          r_polar_mohm=F,v_load_mv=F,v_ocv_fast_mv=F,v_ocv_stable_mv=F,
- *          i_load_a=F <timestamp_ms>
- *
- * @param buf    Buffer de sortie.
- * @param bufsz  Taille du buffer.
- * @param idx    Index de la batterie.
- * @param t      Trigger de la mesure.
- * @param res    Résultat de mesure.
- * @return Nombre d'octets écrits (sans le \0), ou -1 si buffer trop petit.
- */
-static int rint_format_influx(char *buf, size_t bufsz,
-                               uint8_t idx, bmu_rint_trigger_t t,
-                               const bmu_rint_result_t *res)
-{
-    float r_polar = res->r_total_mohm - res->r_ohmic_mohm;
-    int n = snprintf(buf, bufsz,
-        "rint,battery=%u,trigger=%s "
-        "r_ohmic_mohm=%.2f,r_total_mohm=%.2f,r_polar_mohm=%.2f,"
-        "v_load_mv=%.1f,v_ocv_fast_mv=%.1f,v_ocv_stable_mv=%.1f,"
-        "i_load_a=%.4f "
-        "%" PRId64,
-        (unsigned)idx, trigger_str(t),
-        res->r_ohmic_mohm, res->r_total_mohm, r_polar,
-        res->v_load_mv, res->v_ocv_fast_mv, res->v_ocv_stable_mv,
-        res->i_load_a,
-        res->timestamp_ms);
-    if (n < 0 || (size_t)n >= bufsz) {
-        return -1;
-    }
-    return n;
-}
-
-/**
- * @brief Formate une mesure en JSON.
- *
- * @param buf    Buffer de sortie.
- * @param bufsz  Taille du buffer.
- * @param idx    Index de la batterie.
- * @param res    Résultat de mesure.
- * @return Nombre d'octets écrits (sans le \0), ou -1 si buffer trop petit.
- */
-static int __attribute__((unused)) rint_format_json(char *buf, size_t bufsz,
-                                                     uint8_t idx,
-                                                     const bmu_rint_result_t *res)
-{
-    float r_polar = res->r_total_mohm - res->r_ohmic_mohm;
-    int n = snprintf(buf, bufsz,
-        "{\"index\":%u,"
-        "\"r_ohmic_mohm\":%.2f,"
-        "\"r_total_mohm\":%.2f,"
-        "\"r_polar_mohm\":%.2f,"
-        "\"v_load_mv\":%.1f,"
-        "\"v_ocv_stable_mv\":%.1f,"
-        "\"i_load_a\":%.4f,"
-        "\"timestamp\":%" PRId64 ","
-        "\"valid\":%s}",
-        (unsigned)idx,
-        res->r_ohmic_mohm,
-        res->r_total_mohm,
-        r_polar,
-        res->v_load_mv,
-        res->v_ocv_stable_mv,
-        res->i_load_a,
-        res->timestamp_ms,
-        res->valid ? "true" : "false");
-    if (n < 0 || (size_t)n >= bufsz) {
-        return -1;
-    }
-    return n;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -203,62 +113,13 @@ extern "C" void bmu_rint_nvs_load_cache(bmu_rint_result_t *cache, uint8_t nb)
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
- * Publication MQTT
- * ═══════════════════════════════════════════════════════════════════════════ */
-
-/**
- * @brief Publie un résultat R_int sur le broker MQTT.
- *
- * Topic  : bmu/rint/<idx>
- * Payload: InfluxDB line protocol
- * QoS 0, non retenu.
- *
- * @param idx     Index batterie.
- * @param trigger Déclencheur de la mesure.
- * @param res     Résultat validé.
- */
-static void mqtt_publish_rint(uint8_t idx, bmu_rint_trigger_t trigger,
-                               const bmu_rint_result_t *res)
-{
-    if (!bmu_mqtt_is_connected()) {
-        ESP_LOGD(TAG, "MQTT non connecté — publication R_int bat %u ignorée", (unsigned)idx);
-        return;
-    }
-
-    /* Payload InfluxDB line protocol (256 octets suffisent largement) */
-    char payload[256];
-    int n = rint_format_influx(payload, sizeof(payload), idx, trigger, res);
-    if (n < 0) {
-        ESP_LOGW(TAG, "rint_format_influx : buffer trop petit (bat %u)", (unsigned)idx);
-        return;
-    }
-
-    char topic[32];
-    snprintf(topic, sizeof(topic), "bmu/rint/%u", (unsigned)idx);
-
-    esp_err_t ret = bmu_mqtt_publish(topic, payload, 0, 0, false);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "MQTT publish '%s' failed: %s", topic, esp_err_to_name(ret));
-    } else {
-        ESP_LOGD(TAG, "MQTT '%s' publié (%d octets)", topic, n);
-    }
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════
  * Point d'entrée principal
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 /**
- * @brief Route les sorties d'une mesure R_int selon le trigger.
+ * @brief Journalise une mesure R_int et la sauvegarde si elle est valide.
  *
- * Règles :
- *   - Toujours   : log + MQTT (si valid && connecté)
- *   - Periodic / On-demand : NVS save (si valid)
- *   - On-demand  : display/web via polling bmu_rint_get_cached() — pas d'action ici
- *
- * @param idx     Index batterie (0..BMU_MAX_BATTERIES-1).
- * @param trigger Type de déclenchement.
- * @param res     Résultat (jamais NULL, appelant garanti).
+ * L'écran et le BLE lisent le cache via bmu_rint_get_cached().
  */
 extern "C" void rint_output_route(uint8_t idx, bmu_rint_trigger_t trigger,
                                   const bmu_rint_result_t *res)
@@ -269,21 +130,5 @@ extern "C" void rint_output_route(uint8_t idx, bmu_rint_trigger_t trigger,
              (unsigned)idx, trigger_str(trigger),
              res->r_ohmic_mohm, res->r_total_mohm, (int)res->valid);
 
-    /* ── MQTT : toujours, si mesure valide ───────────────────────────────── */
-    if (res->valid) {
-        mqtt_publish_rint(idx, trigger, res);
-    }
-
-    /* ── NVS : periodic + on_demand, si valide ───────────────────────────── */
-    if (res->valid) {
-        if (trigger == BMU_RINT_TRIGGER_PERIODIC ||
-            trigger == BMU_RINT_TRIGGER_ON_DEMAND) {
-            nvs_save_result(idx, res);
-        }
-    }
-
-    /* ── On-demand display/web : polling via bmu_rint_get_cached() ─────── */
-    /* Aucune action ici — le cache est mis à jour dans bmu_rint.cpp avant
-     * l'appel à rint_output_route(). L'UI et le serveur web lisent le cache
-     * via bmu_rint_get_cached(). */
+    if (res->valid) nvs_save_result(idx, res);
 }

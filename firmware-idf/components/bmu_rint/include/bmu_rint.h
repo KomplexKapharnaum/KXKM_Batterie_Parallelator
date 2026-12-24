@@ -11,8 +11,6 @@ extern "C" {
 #endif
 
 typedef enum {
-    BMU_RINT_TRIGGER_OPPORTUNISTIC,
-    BMU_RINT_TRIGGER_PERIODIC,
     BMU_RINT_TRIGGER_ON_DEMAND,
 } bmu_rint_trigger_t;
 
@@ -27,17 +25,35 @@ typedef struct {
     bool    valid;              // Measurement passed all checks
 } bmu_rint_result_t;
 
+/*
+ * Mesure à la demande seulement. L'ouverture et la refermeture de la voie sont
+ * demandées à la tâche de protection, qui peut les refuser.
+ */
+
+/** À passer à bmu_rint_request() pour mesurer toutes les voies connectées. */
+#define BMU_RINT_ALL 0xFF
+
 /**
  * Injecter le contexte protection (appeler avant init).
  */
 void bmu_rint_set_ctx(bmu_protection_ctx_t *ctx);
 
 esp_err_t bmu_rint_init(void);
+
+/** Met une demande en file, sans attendre. ESP_ERR_INVALID_STATE si une
+ *  mesure est demandée ou en cours. */
+esp_err_t bmu_rint_request(uint8_t battery_idx);
+
+/** Traite une demande (corps de la tâche R_int). ESP_ERR_NOT_FOUND si aucune. */
+esp_err_t bmu_rint_task_step(TickType_t wait);
+
+/** Démarre la tâche qui exécute les demandes. */
+esp_err_t bmu_rint_start_task(void);
+
+/** Mesure synchrone (10 s au moins) : tâche R_int seulement. */
 esp_err_t bmu_rint_measure(uint8_t battery_idx, bmu_rint_trigger_t trigger);
 esp_err_t bmu_rint_measure_all(bmu_rint_trigger_t trigger);
 bmu_rint_result_t bmu_rint_get_cached(uint8_t battery_idx);
-void bmu_rint_on_disconnect(uint8_t battery_idx, float v_before_mv, float i_before_a);
-esp_err_t bmu_rint_start_periodic(void);
 
 #ifdef __cplusplus
 }

@@ -121,7 +121,7 @@ esp_err_t bmu_ina237_reconfigure(const bmu_ina237_t *ctx);
 esp_err_t bmu_ina237_read_bus_voltage(const bmu_ina237_t *ctx, float *voltage_mv);
 
 /**
- * @brief Lit le courant en A (signe, negatif = decharge).
+ * @brief Lit le courant en A (signe ; sens du courant a verifier au banc).
  */
 esp_err_t bmu_ina237_read_current(const bmu_ina237_t *ctx, float *current_a);
 

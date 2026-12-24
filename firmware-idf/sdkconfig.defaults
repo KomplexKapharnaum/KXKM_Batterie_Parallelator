@@ -4,6 +4,8 @@ CONFIG_LV_MEM_SIZE_KILOBYTES=64
 
 # WDT elargi pour display LVGL + bus I2C sous charge
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=15
+# Un blocage redémarre : la coupure à l'aveugle du démarrage rouvre les voies
+CONFIG_ESP_TASK_WDT_PANIC=y
 
 # BLE NimBLE (requis par bmu_ble / bmu_ble_victron)
 CONFIG_BT_ENABLED=y

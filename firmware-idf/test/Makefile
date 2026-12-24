@@ -12,7 +12,7 @@ BUILD     = build
 COMP_INC  = -I../components/bmu_types/include
 
 TESTS = test_protection test_vrm_topics test_ble_victron test_config_labels test_vedirect_parser test_i2c_bitbang \
-        test_balancer_logic test_ble_soh test_health_score test_rint test_snapshot test_victron_gatt test_victron_scan \
+        test_ble_soh test_health_score test_rint test_snapshot test_victron_gatt test_victron_scan \
         test_overcurrent
 BINS  = $(addprefix $(BUILD)/,$(TESTS))
 
@@ -46,7 +46,7 @@ $(BUILD)/test_ble_soh: test_ble_soh/main/test_ble_soh.cpp download_unity
 # EXTRA_CXXFLAGS=-DTEST_MAX_CURRENT_A=10.0f rejoue l'ancienne échelle.
 OC_GEN = $(BUILD)/overcurrent
 OC_INC = -Itest_overcurrent/stubs -I$(OC_GEN) \
-         $(foreach c,types config ina237 protection tca9535 balancer rint i2c i2c_bitbang i2c_hotplug climate,-I../components/bmu_$(c)/include)
+         $(foreach c,types config ina237 protection tca9535 rint i2c i2c_bitbang i2c_hotplug climate,-I../components/bmu_$(c)/include)
 OC_SRC = test_overcurrent/main/test_overcurrent.cpp \
          ../components/bmu_i2c/bmu_i2c.cpp \
          ../components/bmu_climate/bmu_climate.cpp \
@@ -55,13 +55,14 @@ OC_SRC = test_overcurrent/main/test_overcurrent.cpp \
          ../components/bmu_tca9535/bmu_tca9535.cpp \
          ../components/bmu_protection/bmu_battery_manager.cpp \
          ../components/bmu_i2c_hotplug/bmu_i2c_hotplug.cpp \
+         ../components/bmu_protection/bmu_protection_store.cpp \
          ../components/bmu_protection/bmu_protection.cpp
 
 $(OC_GEN)/bmu_kconfig.h: ../components/bmu_config/Kconfig ../components/bmu_rint/Kconfig
 	@mkdir -p $(OC_GEN)
 	awk '$$1=="config" {n=$$2} $$1=="default" && n!="" && $$2 ~ /^[0-9]+$$/ {print "#define CONFIG_" n " " $$2; n=""}' $^ > $@
 
-$(BUILD)/test_overcurrent: $(OC_SRC) $(OC_GEN)/bmu_kconfig.h download_unity
+$(BUILD)/test_overcurrent: $(OC_SRC) $(wildcard test_overcurrent/main/*.inc test_overcurrent/stubs/*.h test_overcurrent/stubs/*/*.h) $(OC_GEN)/bmu_kconfig.h download_unity
 	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) -DCONFIG_BMU_I2C_BB_ENABLED=1 -DCONFIG_BMU_I2C_HOTPLUG_INTERVAL_S=10 \
 		-DCONFIG_BMU_I2C_HOTPLUG_STACK_SIZE=3072 -DCONFIG_BMU_I2C_HOTPLUG_TASK_PRIORITY=3 -Wno-missing-field-initializers $(UNITY_INC) $(OC_INC) -o $@ $(OC_SRC) $(UNITY_SRC)
 

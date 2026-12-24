@@ -42,7 +42,9 @@ void bmu_battery_manager_sample(bmu_battery_manager_t *mgr, float elapsed_h)
             mgr->last_current_a[i] = current_a;
             /* Deadband 50 mA (audit M5) : ne pas intégrer le bruit / le
              * courant de fuite d'une batterie OFF (MOSFET ouvert → I≈0) —
-             * évite une dérive lente des compteurs Ah. */
+             * évite une dérive lente des compteurs Ah.
+             * Décharge / charge selon le signe : sens du courant à vérifier au
+             * banc. */
             if (elapsed_h > 0) {
                 if (current_a > 0.05f) {
                     mgr->ah_discharge[i] += current_a * elapsed_h;

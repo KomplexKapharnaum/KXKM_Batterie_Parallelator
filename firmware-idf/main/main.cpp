@@ -11,6 +11,7 @@
 #include "bmu_ina237.h"
 #include "bmu_tca9535.h"
 #include "bmu_protection.h"
+#include "bmu_protection_store.h"
 #include "bmu_battery_manager.h"
 #include "bmu_config.h"
 #include "bmu_wifi.h"
@@ -18,7 +19,6 @@
 #include "bmu_mqtt.h"
 #include "bmu_influx.h"
 #include "bmu_influx_store.h"
-#include "bmu_balancer.h"
 #include "bmu_ble_victron_gatt.h"
 #include "bmu_ble_victron_scan.h"
 #include "bmu_sntp.h"
@@ -64,7 +64,6 @@
 static const char *TAG = "MAIN";
 
 // ── Snapshot distribution queues ──
-static QueueHandle_t s_q_balancer = NULL;
 static QueueHandle_t s_q_display  = NULL;
 static QueueHandle_t s_q_cloud    = NULL;
 static QueueHandle_t s_q_ble      = NULL;
@@ -158,7 +157,7 @@ static void cloud_telemetry_task(void *pv)
                 .r_ohmic_mohm  = NAN,
                 .r_total_mohm  = NAN,
                 .soh_percent   = NAN,
-                .balancer_duty = -1,
+                .balancer_duty = -1, /* équilibreur retiré */
             };
 
 #if CONFIG_BMU_RINT_ENABLED
@@ -173,13 +172,6 @@ static void cloud_telemetry_task(void *pv)
             float soh = bmu_soh_get_cached(i);
             if (soh >= 0) full.soh_percent = soh * 100.0f;
 #endif
-
-            if (bmu_balancer_is_off((uint8_t)i)) {
-                full.balancer_duty = 0; /* Currently in OFF phase */
-            } else {
-                int duty = bmu_balancer_get_duty_pct((uint8_t)i);
-                if (duty < 100) full.balancer_duty = duty;
-            }
 
 #if CONFIG_BMU_INFLUX_DIRECT_ENABLED
             bmu_influx_write_battery_full(&full);
@@ -200,10 +192,6 @@ static void cloud_telemetry_task(void *pv)
             if (!isnan(full.soh_percent)) {
                 plen += snprintf(payload + plen, sizeof(payload) - plen,
                     ",\"soh\":%.1f", full.soh_percent);
-            }
-            if (full.balancer_duty >= 0) {
-                plen += snprintf(payload + plen, sizeof(payload) - plen,
-                    ",\"bal_duty\":%d", full.balancer_duty);
             }
             snprintf(payload + plen, sizeof(payload) - plen, "}");
 
@@ -328,16 +316,20 @@ extern "C" void app_main(void)
 
     /* ── 1. NVS + Config runtime ──────────────────────────────────── */
     bmu_nvs_init();
+    /* Marqué tout de suite : un redémarrage avant l'init de la protection ne
+     * doit pas passer pour un premier démarrage. */
+    if (bmu_nvs_was_erased() && bmu_protection_store_mark_lost() != ESP_OK) {
+        ESP_LOGE(TAG, "Perte des verrous non mémorisée");
+    }
     bmu_config_load();
     bmu_config_log();
 
     /* ── 1b. Create RTOS queues ─────────────────────────────────────── */
-    s_q_balancer = xQueueCreate(1, sizeof(bmu_snapshot_t));
     s_q_display  = xQueueCreate(1, sizeof(bmu_snapshot_t));
     s_q_cloud    = xQueueCreate(1, sizeof(bmu_snapshot_t)); /* xQueueOverwrite : longueur 1 */
     s_q_ble      = xQueueCreate(1, sizeof(bmu_snapshot_t));
     s_q_cmd      = xQueueCreate(8, sizeof(bmu_cmd_t));
-    if (!s_q_balancer || !s_q_display || !s_q_cloud || !s_q_ble || !s_q_cmd) {
+    if (!s_q_display || !s_q_cloud || !s_q_ble || !s_q_cmd) {
         ESP_LOGE(TAG, "Failed to create RTOS queues");
         return;
     }
@@ -486,7 +478,6 @@ extern "C" void app_main(void)
 
     // Wire RTOS queues to protection
     bmu_protection_queues_t prot_queues = {
-        .q_balancer = s_q_balancer,
         .q_display  = s_q_display,
         .q_cloud    = s_q_cloud,
         .q_ble      = s_q_ble,
@@ -509,9 +500,9 @@ extern "C" void app_main(void)
 
 #if CONFIG_BMU_RINT_ENABLED
     bmu_rint_set_ctx(&prot);
-    bmu_rint_init();
-    if (nb_ina > 0) {
-        bmu_rint_start_periodic();
+    /* Mesure à la demande seulement ; la tâche attend, hotplug compris. */
+    if (bmu_rint_init() != ESP_OK || bmu_rint_start_task() != ESP_OK) {
+        ESP_LOGE(TAG, "R_int task not started");
     }
 #endif
 
@@ -537,14 +528,6 @@ extern "C" void app_main(void)
        buffer offline (cf. compromis QoS documenté). */
     bmu_influx_store_init();
 #endif
-    {
-        bmu_balancer_config_t bal_cfg = {
-            .q_snapshot = s_q_balancer,
-            .q_cmd      = s_q_cmd,
-        };
-        bmu_balancer_init(&bal_cfg);
-        bmu_balancer_start_task(3, 3072);
-    }
     if (bmu_wifi_is_connected()) {
         bmu_mqtt_init();
 #if CONFIG_BMU_INFLUX_DIRECT_ENABLED

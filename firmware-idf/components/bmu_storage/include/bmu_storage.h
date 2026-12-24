@@ -32,6 +32,8 @@ esp_err_t bmu_usb_msc_init(void);
 
 /* ── NVS (credentials + config) ──────────────────────────────────────── */
 esp_err_t bmu_nvs_init(void);
+/** Vrai si bmu_nvs_init() a effacé la partition (réglages et verrous perdus). */
+bool bmu_nvs_was_erased(void);
 esp_err_t bmu_nvs_get_str(const char *key, char *buf, size_t len);
 esp_err_t bmu_nvs_set_str(const char *key, const char *value);
 

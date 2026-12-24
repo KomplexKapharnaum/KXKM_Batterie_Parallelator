@@ -165,6 +165,13 @@ esp_err_t bmu_tca9535_set_led(bmu_tca9535_handle_t *handle,
                               bool                  green);
 
 /**
+ * @brief Ferme plusieurs voies d'une carte en une seule ecriture relue.
+ *
+ * @param channels Masque des voies (bit n = voie n, 0-3)
+ */
+esp_err_t bmu_tca9535_close_channels(bmu_tca9535_handle_t *handle, uint8_t channels);
+
+/**
  * @brief Lit l'etat de l'entree alerte d'une voie batterie.
  *
  * Mapping PCB (numeros inverses) :

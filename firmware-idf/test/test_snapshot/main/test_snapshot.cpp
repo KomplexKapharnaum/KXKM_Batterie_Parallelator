@@ -91,17 +91,6 @@ void test_snapshot_cmd_topology_changed(void) {
     TEST_ASSERT_EQUAL_UINT8(4, cmd.payload.topology.nb_tca);
 }
 
-void test_snapshot_cmd_balance_request(void) {
-    bmu_cmd_t cmd;
-    cmd.type = CMD_BALANCE_REQUEST;
-    cmd.payload.balance_req.battery_idx = 7;
-    cmd.payload.balance_req.on = false;
-
-    TEST_ASSERT_EQUAL(CMD_BALANCE_REQUEST, cmd.type);
-    TEST_ASSERT_EQUAL_UINT8(7, cmd.payload.balance_req.battery_idx);
-    TEST_ASSERT_FALSE(cmd.payload.balance_req.on);
-}
-
 void test_snapshot_cmd_web_switch(void) {
     bmu_cmd_t cmd;
     cmd.type = CMD_WEB_SWITCH;
@@ -129,7 +118,6 @@ int main(void) {
     RUN_TEST(test_snapshot_fleet_max_ignores_disconnected);
     RUN_TEST(test_snapshot_max_batteries_fits);
     RUN_TEST(test_snapshot_cmd_topology_changed);
-    RUN_TEST(test_snapshot_cmd_balance_request);
     RUN_TEST(test_snapshot_cmd_web_switch);
     RUN_TEST(test_device_global_idx_mapping);
     return UNITY_END();
