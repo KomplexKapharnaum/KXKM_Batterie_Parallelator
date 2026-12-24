@@ -115,6 +115,45 @@ static esp_err_t ina237_read_reg24_retry(i2c_master_dev_handle_t dev,
     return ret;
 }
 
+/* vTaskDelay(n) peut rendre la main juste avant le n-ième tick, et
+ * pdMS_TO_TICKS(5) vaut 0 à 100 Hz : au moins un tick plein, plus un. */
+static void ina237_wait_after_reset(void)
+{
+    TickType_t ticks = pdMS_TO_TICKS(INA237_RESET_DELAY_MS);
+    vTaskDelay((ticks > 0 ? ticks : 1) + 1);
+}
+
+/* Une écriture acquittée ne garantit pas le contenu : CONFIG resté à 0 avec
+ * SHUNT_CAL=4096 ferait lire le courant divisé par 4. Registres relus :
+ * SBOSA20A Tables 7-5 (CONFIG), 7-6 (ADC_CONFIG), 7-7 (SHUNT_CAL). */
+template <typename ReadReg16>
+static esp_err_t ina237_verify_setup(ReadReg16 read_reg16, uint8_t addr, uint16_t shunt_cal)
+{
+    const struct {
+        uint8_t reg;
+        uint16_t expected;
+        const char *name;
+    } checks[] = {
+        { INA237_REG_CONFIG,     INA237_CONFIG_ADCRANGE_1, "CONFIG" },
+        { INA237_REG_SHUNT_CAL,  shunt_cal,                "SHUNT_CAL" },
+        { INA237_REG_ADC_CONFIG, INA237_ADC_CONFIG_BMU,    "ADC_CONFIG" },
+    };
+    for (const auto &check : checks) {
+        uint16_t value = 0;
+        esp_err_t ret = read_reg16(check.reg, &value);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "[0x%02X] Echec relecture %s: %s", addr, check.name, esp_err_to_name(ret));
+            return ret;
+        }
+        if (value != check.expected) {
+            ESP_LOGE(TAG, "[0x%02X] %s relu 0x%04X, attendu 0x%04X",
+                     addr, check.name, value, check.expected);
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+    }
+    return ESP_OK;
+}
+
 /* ── Initialisation ───────────────────────────────────────────────────────── */
 
 esp_err_t bmu_ina237_init(i2c_master_bus_handle_t bus, uint8_t addr,
@@ -228,7 +267,7 @@ esp_err_t bmu_ina237_init(i2c_master_bus_handle_t bus, uint8_t addr,
         }
     }
     /* Attente post-reset (datasheet : typique 1 ms) */
-    vTaskDelay(pdMS_TO_TICKS(INA237_RESET_DELAY_MS));
+    ina237_wait_after_reset();
 
     /* 4. CONFIG : ADCRANGE=1 (+-40.96 mV), pas de delai de conversion */
     ret = ina237_write_reg16_retry(ctx->dev, INA237_REG_CONFIG, INA237_CONFIG_ADCRANGE_1);
@@ -251,6 +290,14 @@ esp_err_t bmu_ina237_init(i2c_master_bus_handle_t bus, uint8_t addr,
     ret = ina237_write_reg16_retry(ctx->dev, INA237_REG_ADC_CONFIG, INA237_ADC_CONFIG_BMU);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "[0x%02X] Echec ecriture ADC_CONFIG: %s", addr, esp_err_to_name(ret));
+        goto fail_remove_device;
+    }
+
+    /* Relecture avant d'accepter le capteur */
+    ret = ina237_verify_setup(
+        [ctx](uint8_t reg, uint16_t *value) { return ina237_read_reg16_retry(ctx->dev, reg, value); },
+        addr, shunt_cal);
+    if (ret != ESP_OK) {
         goto fail_remove_device;
     }
 
@@ -525,7 +572,7 @@ esp_err_t bmu_ina237_bb_init(bmu_i2c_bb_handle_t bb, uint8_t addr,
     }
 
     bmu_i2c_bb_write_reg16(bb, addr, INA237_REG_CONFIG, INA237_CONFIG_RST);
-    vTaskDelay(pdMS_TO_TICKS(2));
+    ina237_wait_after_reset();
 
     ctx->current_lsb = max_current_a / 32768.0f;
     if (max_current_a * (float)r_shunt_uohm > INA237_ADCRANGE1_FULL_SCALE_UV * 1.0001f) {
@@ -538,8 +585,17 @@ esp_err_t bmu_ina237_bb_init(bmu_i2c_bb_handle_t bb, uint8_t addr,
     if (ret == ESP_OK) {
         ret = bmu_i2c_bb_write_reg16(bb, addr, INA237_REG_SHUNT_CAL, cal_reg);
     }
+    if (ret == ESP_OK) {
+        ret = bmu_i2c_bb_write_reg16(bb, addr, INA237_REG_ADC_CONFIG, INA237_ADC_CONFIG_BMU);
+    }
+    if (ret == ESP_OK) {
+        ret = ina237_verify_setup(
+            [bb, addr](uint8_t reg, uint16_t *value) {
+                return bmu_i2c_bb_read_reg16(bb, addr, reg, value);
+            },
+            addr, cal_reg);
+    }
     if (ret != ESP_OK) return ret;
-    bmu_i2c_bb_write_reg16(bb, addr, INA237_REG_ADC_CONFIG, INA237_ADC_CONFIG_BMU);
 
     ctx->ready = true;
     ESP_LOGI(TAG, "[0x%02X] BB INA237 init OK", addr);
