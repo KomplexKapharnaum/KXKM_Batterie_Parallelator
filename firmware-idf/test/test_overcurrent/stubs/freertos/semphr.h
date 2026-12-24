@@ -1,6 +1,9 @@
 #pragma once
 #include "freertos/FreeRTOS.h"
+/* Mutex non récursif avec état : une double prise échoue et se compte.
+ * Fonctions définies dans test_overcurrent.cpp. */
 typedef void *SemaphoreHandle_t;
-static inline SemaphoreHandle_t xSemaphoreCreateMutex(void) { static int m; return &m; }
-static inline BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t t) { (void)s; (void)t; return pdTRUE; }
-static inline BaseType_t xSemaphoreGive(SemaphoreHandle_t s) { (void)s; return pdTRUE; }
+SemaphoreHandle_t xSemaphoreCreateMutex(void);
+BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t t);
+BaseType_t xSemaphoreGive(SemaphoreHandle_t s);
+static inline void vSemaphoreDelete(SemaphoreHandle_t s) { (void)s; }

@@ -81,6 +81,7 @@ typedef struct {
     i2c_master_dev_handle_t dev;     /**< Handle I2C device ESP-IDF          */
     uint8_t                 addr;    /**< Adresse 7-bit (0x40-0x4F)         */
     float                   current_lsb; /**< CURRENT_LSB en A/bit          */
+    uint16_t                shunt_cal;   /**< SHUNT_CAL attendu             */
     bool                    ready;   /**< true si init+calibration OK       */
 } bmu_ina237_t;
 
@@ -99,6 +100,20 @@ typedef struct {
 esp_err_t bmu_ina237_init(i2c_master_bus_handle_t bus, uint8_t addr,
                           uint32_t r_shunt_uohm, float max_current_a,
                           bmu_ina237_t *ctx);
+
+/**
+ * @brief Relit CONFIG, ADC_CONFIG et SHUNT_CAL d'un capteur en service.
+ * @return ESP_ERR_INVALID_RESPONSE si une valeur diffère de celle attendue, et
+ *         dans ce seul cas ; une lecture ratée rend un autre code.
+ */
+esp_err_t bmu_ina237_verify_config(const bmu_ina237_t *ctx);
+
+/**
+ * @brief Réécrit la configuration sur le handle existant, sans reset. La mesure
+ * n'est pas à croire avant qu'un bmu_ina237_verify_config() ultérieur
+ * réussisse.
+ */
+esp_err_t bmu_ina237_reconfigure(const bmu_ina237_t *ctx);
 
 /**
  * @brief Lit la tension bus en mV.

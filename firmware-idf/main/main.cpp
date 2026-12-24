@@ -2,7 +2,8 @@
  * @file main.cpp
  * @brief KXKM BMU — ESP-IDF v5.4 (BOX-3)
  *
- * Init order: NVS → BSP/Display → WiFi → I2C (non-bloquant) → Protection → Cloud → Web
+ * Init order: bus I2C + coupure aveugle → NVS → Display → BLE/WiFi → scan I2C
+ *             → Protection → Cloud → tâche de protection + hotplug
  * I2C hotplug: tache FreeRTOS bmu_i2c_hotplug re-scanne le bus periodiquement.
  * L'absence de sensors I2C ne bloque JAMAIS le boot.
  */
@@ -27,7 +28,6 @@
 #include "bmu_climate.h"
 #include "bmu_ota.h"
 #include "bmu_vrm.h"
-#include "bmu_i2c_bitbang.h"
 #if CONFIG_BMU_SOH_ENABLED
 #include "bmu_soh.h"
 #endif
@@ -44,11 +44,22 @@
 #include "esp_log.h"
 #include "esp_spiffs.h"
 #include "bmu_types.h"
+#include "bsp/esp-box-3.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include <cstdio>
 #include <math.h>
+#include <cstring>
+
+/* Le second bus (bit-bang, batteries 17-32) n'est ni mesuré ni coupé par la
+ * tâche de protection. */
+#if CONFIG_BMU_I2C_BB_ENABLED
+#error "CONFIG_BMU_I2C_BB_ENABLED : le second bus I2C bit-bang n'est pas couvert par la protection, le désactiver"
+#endif
+
+#define I2C_SCAN_ATTEMPTS 3
 
 static const char *TAG = "MAIN";
 
@@ -63,20 +74,6 @@ static QueueHandle_t s_q_cmd      = NULL;
 
 QueueHandle_t bmu_get_cmd_queue(void) {
     return s_q_cmd;
-}
-
-static bool bitbang_bus_conflicts_with_vedirect(void)
-{
-#if CONFIG_BMU_I2C_BB_ENABLED && defined(CONFIG_BMU_VEDIRECT_ENABLED) && CONFIG_BMU_VEDIRECT_ENABLED
-    const int bb_sda = CONFIG_BMU_I2C_BB_SDA_GPIO;
-    const int bb_scl = CONFIG_BMU_I2C_BB_SCL_GPIO;
-    const int ve_rx = CONFIG_BMU_VEDIRECT_RX_GPIO;
-    const int ve_tx = CONFIG_BMU_VEDIRECT_TX_GPIO;
-    return ve_rx == bb_sda || ve_rx == bb_scl ||
-           (ve_tx >= 0 && (ve_tx == bb_sda || ve_tx == bb_scl));
-#else
-    return false;
-#endif
 }
 
 /* ── Cloud telemetry task ──────────────────────────────────────────── */
@@ -307,6 +304,28 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "  Free heap: %lu bytes", (unsigned long)esp_get_free_heap_size());
     ESP_LOGI(TAG, "══════════════════════════════════════════════");
 
+    /* ── 0. Bus I2C BMU et coupure à l'aveugle ────────────────────────
+     * Avant écran, BLE et WiFi : après un reboot logiciel les TCA9535 gardent
+     * leurs sorties, et les voies restent fermées sans protection.
+     * bsp_i2c_init() est idempotent, l'écran le rappelle ensuite. */
+    static i2c_master_bus_handle_t i2c_bus = NULL;
+    bool i2c_ok = false;
+    esp_err_t i2c_ret = bsp_i2c_init();
+    if (i2c_ret == ESP_OK) i2c_ret = bmu_i2c_init(&i2c_bus);
+    if (i2c_ret == ESP_OK) {
+        i2c_ok = true;
+        esp_err_t rec_ret = bmu_i2c_bus_recover(); /* device stuck reliquat */
+        if (rec_ret != ESP_OK) {
+            ESP_LOGW(TAG, "Bus recovery failed: %s — continuing", esp_err_to_name(rec_ret));
+        }
+        /* Les esclaves derrière l'isolateur peuvent ne pas répondre tout de
+         * suite : quelques passes tant que personne n'acquitte. */
+        const int acked = bmu_tca9535_blind_all_off_retry(i2c_bus);
+        ESP_LOGW(TAG, "Coupure aveugle au démarrage : %d TCA9535 ont acquitté", acked);
+    } else {
+        ESP_LOGE(TAG, "I2C BMU init failed: %s — coupure aveugle impossible", esp_err_to_name(i2c_ret));
+    }
+
     /* ── 1. NVS + Config runtime ──────────────────────────────────── */
     bmu_nvs_init();
     bmu_config_load();
@@ -315,7 +334,7 @@ extern "C" void app_main(void)
     /* ── 1b. Create RTOS queues ─────────────────────────────────────── */
     s_q_balancer = xQueueCreate(1, sizeof(bmu_snapshot_t));
     s_q_display  = xQueueCreate(1, sizeof(bmu_snapshot_t));
-    s_q_cloud    = xQueueCreate(2, sizeof(bmu_snapshot_t));
+    s_q_cloud    = xQueueCreate(1, sizeof(bmu_snapshot_t)); /* xQueueOverwrite : longueur 1 */
     s_q_ble      = xQueueCreate(1, sizeof(bmu_snapshot_t));
     s_q_cmd      = xQueueCreate(8, sizeof(bmu_cmd_t));
     if (!s_q_balancer || !s_q_display || !s_q_cloud || !s_q_ble || !s_q_cmd) {
@@ -370,17 +389,18 @@ extern "C" void app_main(void)
     }
 
     /* ── 7. I2C BMU — NON BLOQUANT ─────────────────────────────────── */
-    /* Le BSP a deja cree les deux bus I2C dans bsp_display_start().
-     * bmu_i2c_init() recupere le handle du bus DOCK (I2C_NUM_1, GPIO40/41).
-     * Si ca echoue (pas de pull-ups, pas de dock), on continue sans I2C. */
-    i2c_master_bus_handle_t i2c_bus = NULL;
-    bool i2c_ok = false;
-    esp_err_t i2c_ret = bmu_i2c_init(&i2c_bus);
-    if (i2c_ret == ESP_OK) {
-        ESP_LOGI(TAG, "I2C BMU bus OK");
-        i2c_ok = true;
-    } else {
-        ESP_LOGW(TAG, "I2C BMU init failed: %s — running sans sensors", esp_err_to_name(i2c_ret));
+    /* bmu_i2c_init() recupere le handle d'un bus cree par le BSP. Si l'essai
+     * du début a échoué, nouvel essai après l'écran. Si ca echoue encore, on
+     * continue sans I2C. */
+    if (!i2c_ok) {
+        i2c_ret = bmu_i2c_init(&i2c_bus);
+        if (i2c_ret == ESP_OK) {
+            i2c_ok = true;
+            const int acked = bmu_tca9535_blind_all_off_retry(i2c_bus);
+            ESP_LOGW(TAG, "Coupure aveugle après écran : %d TCA9535 ont acquitté", acked);
+        } else {
+            ESP_LOGW(TAG, "I2C BMU init failed: %s — running sans sensors", esp_err_to_name(i2c_ret));
+        }
     }
 
     /* ── 8. Scan I2C + init sensors (si bus ok) ──────────────────── */
@@ -393,23 +413,15 @@ extern "C" void app_main(void)
     static bool topology_ok = false;
 
     if (i2c_ok) {
-        /* ── 8-pre. Bus recovery preventif (cas device stuck reliquat) ── */
-        ESP_LOGI(TAG, "Bus recovery I2C preventif...");
-        esp_err_t rec_ret = bmu_i2c_bus_recover();
-        if (rec_ret != ESP_OK) {
-            ESP_LOGW(TAG, "Bus recovery failed: %s — continuing", esp_err_to_name(rec_ret));
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));  /* laisser le bus se stabiliser */
-
         /* Le scan diagnostic sert de "warm-up" du bus I2C — sans lui,
          * les esclaves derriere l'ISO1540 ne repondent pas.
          * IMPORTANT: ne pas supprimer ce scan. */
-        /* Scan + init avec retry — les INA237 derriere l'ISO1540
+        /* Scan + init avec retry borné — les INA237 derriere l'ISO1540
          * peuvent mettre 1-2s a repondre apres power-on. */
-        for (int attempt = 0; attempt < 3; attempt++) {
+        for (int attempt = 0; attempt < I2C_SCAN_ATTEMPTS; attempt++) {
             if (attempt > 0) {
-                ESP_LOGW(TAG, "I2C scan retry %d/3 — attente 500ms", attempt + 1);
-                i2c_master_bus_reset(i2c_bus);
+                ESP_LOGW(TAG, "I2C scan retry %d/%d — attente 500ms", attempt + 1, I2C_SCAN_ATTEMPTS);
+                bmu_i2c_bus_recover();
                 vTaskDelay(pdMS_TO_TICKS(500));
             }
 
@@ -417,17 +429,19 @@ extern "C" void app_main(void)
             ESP_LOGI(TAG, "I2C scan: %d devices", dev_count);
 
             /* Bus reset apres scan pour nettoyer les handles internes */
-            i2c_master_bus_reset(i2c_bus);
+            bmu_i2c_bus_recover();
             vTaskDelay(pdMS_TO_TICKS(50));
 
-            /* Si le scan diagnostic a trouve tres peu de devices (< 9 = 8 INA + 1 TCA min),
-             * le bus est probablement en mauvais etat. On saute les scan_init qui
-             * spinent lourdement sur un bus degrade et laisse le hotplug task
-             * reessayer en background plus tard (il est plus tolerant). */
-            if (dev_count < 9) {
-                ESP_LOGW(TAG, "I2C bus degrade (%d/10 devices) — skip scan_init, hotplug prendra le relais", dev_count);
-                break;
-            }
+            /* Coupure répétée une fois le bus « réchauffé » */
+            bmu_tca9535_blind_all_off(i2c_bus);
+
+            if (dev_count == 0) continue;
+
+            /* Libérer les handles de l'essai précédent avant de rescanner */
+            for (int i = 0; i < nb_ina; i++) i2c_master_bus_rm_device(ina[i].dev);
+            for (int t = 0; t < nb_tca; t++) i2c_master_bus_rm_device(tca[t].dev);
+            memset(ina, 0, sizeof(ina));
+            memset(tca, 0, sizeof(tca));
 
             bmu_ina237_scan_init(i2c_bus, 2000, INA237_CURRENT_FULL_SCALE_A, ina, &nb_ina);
             ESP_LOGI(TAG, "INA237: %d", nb_ina);
@@ -467,64 +481,6 @@ extern "C" void app_main(void)
         }
     }
 
-    /* ── 8b. I2C Bus 2 — bit-bang (batteries 17-32) ──────────────────── */
-#if CONFIG_BMU_I2C_BB_ENABLED
-    static bmu_ina237_bb_t ina_bb[INA237_MAX_DEVICES] = {};
-    uint8_t nb_ina_bb = 0;
-    static bmu_tca9535_bb_handle_t tca_bb[TCA9535_MAX_DEVICES] = {};
-    uint8_t nb_tca_bb = 0;
-
-#if defined(CONFIG_BMU_VEDIRECT_ENABLED) && CONFIG_BMU_VEDIRECT_ENABLED
-    if (bitbang_bus_conflicts_with_vedirect()) {
-        ESP_LOGW(TAG, "I2C bus 2 skippe: conflit de pins avec VE.Direct "
-                      "(BB SDA=%d SCL=%d, VE RX=%d TX=%d)",
-                 CONFIG_BMU_I2C_BB_SDA_GPIO,
-                 CONFIG_BMU_I2C_BB_SCL_GPIO,
-                 CONFIG_BMU_VEDIRECT_RX_GPIO,
-                 CONFIG_BMU_VEDIRECT_TX_GPIO);
-    } else
-#endif
-    {
-        bmu_i2c_bb_config_t bb_cfg = {
-            .sda_gpio = CONFIG_BMU_I2C_BB_SDA_GPIO,
-            .scl_gpio = CONFIG_BMU_I2C_BB_SCL_GPIO,
-            .freq_hz = CONFIG_BMU_I2C_BB_FREQ_HZ,
-        };
-        bmu_i2c_bb_handle_t bb_bus = NULL;
-        if (bmu_i2c_bb_init(&bb_cfg, &bb_bus) == ESP_OK) {
-            ESP_LOGI(TAG, "I2C bus 2 (bit-bang) OK");
-
-            bmu_ina237_bb_scan_init(bb_bus, 2000, INA237_CURRENT_FULL_SCALE_A, ina_bb, &nb_ina_bb);
-            ESP_LOGI(TAG, "Bus 2 INA237: %d", nb_ina_bb);
-
-            vTaskDelay(pdMS_TO_TICKS(10));
-
-            bmu_tca9535_bb_scan_init(bb_bus, tca_bb, TCA9535_MAX_DEVICES, &nb_tca_bb);
-            ESP_LOGI(TAG, "Bus 2 TCA9535: %d", nb_tca_bb);
-        } else {
-            ESP_LOGW(TAG, "I2C bus 2 init failed — single bus mode");
-        }
-    }
-
-    /* Update topology for dual bus */
-    {
-        bool bus1_ok = (nb_ina == 0 && nb_tca == 0) ||
-                       bmu_protection_topology_complete(ina, nb_ina, tca, nb_tca);
-        bool bus2_ok = (nb_ina_bb == 0 && nb_tca_bb == 0) || (nb_tca_bb * 4 == nb_ina_bb);
-        topology_ok = bus1_ok && bus2_ok;
-        if (!topology_ok) {
-            ESP_LOGW(TAG, "TOPOLOGY: bus1(%d TCA * 4 != %d INA) bus2(%d TCA * 4 != %d INA)",
-                     nb_tca, nb_ina, nb_tca_bb, nb_ina_bb);
-        }
-    }
-
-    uint8_t total_ina = nb_ina + nb_ina_bb;
-    ESP_LOGI(TAG, "Total batteries: %d (%d + %d)", total_ina, nb_ina, nb_ina_bb);
-#else
-    uint8_t nb_ina_bb = 0;
-    uint8_t total_ina = nb_ina;
-#endif
-
     /* ── 9. Protection + Battery Manager ───────────────────────────── */
     ESP_ERROR_CHECK(bmu_protection_init(&prot, ina, nb_ina, tca, nb_tca));
 
@@ -540,8 +496,9 @@ extern "C" void app_main(void)
 
     bmu_battery_manager_init(&mgr, ina, nb_ina);
     bmu_ble_set_nb_ina(nb_ina); /* Update BLE after I2C scan */
-    if (nb_ina > 0) {
-        bmu_battery_manager_start(&mgr);
+    /* Même sans capteur au démarrage : le hotplug peut en ajouter. */
+    if (i2c_ok && bmu_battery_manager_start(&mgr) != ESP_OK) {
+        ESP_LOGE(TAG, "Battery manager task not started");
     }
 
 #if CONFIG_BMU_SOH_ENABLED
@@ -561,29 +518,6 @@ extern "C" void app_main(void)
     /* Display context: nb_ina_ptr pointe vers prot.nb_ina (live via hotplug) */
     disp_ctx.q_snapshot = s_q_display;
     bmu_display_request_update();
-
-    /* ── 9c. I2C Hotplug (si bus ok ET devices trouves au boot) ─────── */
-#ifdef CONFIG_BMU_I2C_HOTPLUG_ENABLED
-    if (i2c_ok && (nb_ina > 0 || nb_tca > 0)) {
-        bmu_hotplug_cfg_t hp_cfg = {
-            .bus = i2c_bus,
-            .ina_devices = ina,
-            .tca_devices = tca,
-            .nb_ina = &nb_ina,
-            .nb_tca = &nb_tca,
-            .topology_ok = &topology_ok,
-            .prot = &prot,
-            .mgr = &mgr,
-            .q_cmd = s_q_cmd,
-            .nb_ina_mutex = nb_ina_mutex,
-        };
-        if (bmu_hotplug_init(&hp_cfg) == ESP_OK) {
-            bmu_hotplug_start();
-            ESP_LOGI(TAG, "I2C hotplug active — scan every %ds",
-                     CONFIG_BMU_I2C_HOTPLUG_INTERVAL_S);
-        }
-    }
-#endif
 
     /* ── 9b. BLE Victron (si enabled) ──────────────────────────────── */
 #ifdef CONFIG_BMU_VICTRON_BLE_ENABLED
@@ -649,13 +583,49 @@ extern "C" void app_main(void)
             bmu_protection_all_off(&prot);
         }
         const uint32_t prot_period_ms = 200;
-        bmu_protection_start_task(&prot, prot_period_ms, 8, 8192);
-        ESP_LOGI(TAG, "Protection task launched (period=%lums, prio=8, nb_ina=%d)",
-                 (unsigned long)prot_period_ms, nb_ina);
+        esp_err_t prot_ret = bmu_protection_start_task(&prot, prot_period_ms, 8, 8192);
+        if (prot_ret != ESP_OK) {
+            ESP_LOGE(TAG, "Protection task NOT started (%s) — toutes voies tenues ouvertes",
+                     esp_err_to_name(prot_ret));
+            /* Le maintien refuse toute fermeture (écran, BLE, R_int). */
+            for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
+                bmu_protection_set_channel_hold(&prot, i, true);
+            }
+            bmu_protection_all_off(&prot);
+            bmu_tca9535_blind_all_off(i2c_bus);
+        } else {
+            ESP_LOGI(TAG, "Protection task launched (period=%lums, prio=8, nb_ina=%d)",
+                     (unsigned long)prot_period_ms, nb_ina);
 
-        /* Small delay to let protection task do its warm-up before display
-         * starts reading battery values. */
-        vTaskDelay(pdMS_TO_TICKS(1100));
+            /* ── 14b. I2C Hotplug, même si rien n'a été trouvé au démarrage.
+             * Après la protection : il lève les maintiens qu'il ne motive pas. */
+#ifdef CONFIG_BMU_I2C_HOTPLUG_ENABLED
+            bmu_hotplug_cfg_t hp_cfg = {
+                .bus = i2c_bus,
+                .ina_devices = ina,
+                .tca_devices = tca,
+                .nb_ina = &nb_ina,
+                .nb_tca = &nb_tca,
+                .topology_ok = &topology_ok,
+                .prot = &prot,
+                .mgr = &mgr,
+                .q_cmd = s_q_cmd,
+                .nb_ina_mutex = nb_ina_mutex,
+            };
+            esp_err_t hp_ret = bmu_hotplug_init(&hp_cfg);
+            if (hp_ret == ESP_OK) hp_ret = bmu_hotplug_start();
+            if (hp_ret == ESP_OK) {
+                ESP_LOGI(TAG, "I2C hotplug active — scan every %ds",
+                         CONFIG_BMU_I2C_HOTPLUG_INTERVAL_S);
+            } else {
+                ESP_LOGE(TAG, "I2C hotplug NOT started: %s", esp_err_to_name(hp_ret));
+            }
+#endif
+
+            /* Small delay to let protection task do its warm-up before display
+             * starts reading battery values. */
+            vTaskDelay(pdMS_TO_TICKS(1100));
+        }
     }
 
     /* ── 15. Start display updates (AFTER protection is running) ──── */

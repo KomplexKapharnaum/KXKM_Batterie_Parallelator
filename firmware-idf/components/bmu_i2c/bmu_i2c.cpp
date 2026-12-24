@@ -15,7 +15,7 @@ static std::atomic<int> s_consecutive_failures{0};
 
 esp_err_t bmu_i2c_init(i2c_master_bus_handle_t *bus_handle)
 {
-    /* Le bus DOCK BSP (I2C_NUM_1, GPIO40/41) est deja cree par bsp_i2c_init().
+    /* Le bus DOCK BSP (BMU_I2C_PORT, GPIO40/41) est deja cree par bsp_i2c_init().
      * On recupere le handle existant plutot que de recreer le bus. */
     esp_err_t ret = i2c_master_get_bus_handle(BMU_I2C_PORT, bus_handle);
     if (ret == ESP_OK) {
@@ -30,7 +30,7 @@ esp_err_t bmu_i2c_init(i2c_master_bus_handle_t *bus_handle)
     /* Create I2C bus mutex for multi-register atomic operations (audit H-01) */
     // Priority inheritance: if prio-3 task holds this mutex and prio-8 protection
     // task blocks on it, FreeRTOS boosts prio-3 to prio-8 until release.
-    s_i2c_mutex = xSemaphoreCreateMutex();
+    if (s_i2c_mutex == NULL) s_i2c_mutex = xSemaphoreCreateMutex();
     configASSERT(s_i2c_mutex != NULL);
 
     return ret;
@@ -47,13 +47,13 @@ esp_err_t bmu_i2c_add_device(i2c_master_bus_handle_t bus, uint8_t addr,
     return i2c_master_bus_add_device(bus, &dev_config, dev);
 }
 
-esp_err_t bmu_i2c_probe(i2c_master_bus_handle_t bus, uint8_t addr, TickType_t timeout_ticks)
+esp_err_t bmu_i2c_probe(i2c_master_bus_handle_t bus, uint8_t addr, int timeout_ms)
 {
     if (bmu_i2c_lock() != ESP_OK) {
         return ESP_ERR_TIMEOUT;
     }
 
-    esp_err_t ret = i2c_master_probe(bus, addr, timeout_ticks);
+    esp_err_t ret = i2c_master_probe(bus, addr, timeout_ms);
     bmu_i2c_unlock();
     return ret;
 }
@@ -99,7 +99,7 @@ int bmu_i2c_scan(i2c_master_bus_handle_t bus)
             uint8_t reg = (addr <= 0x27) ? 0x00 : 0x3E;
             uint8_t rx[2] = {0};
             esp_err_t ret = i2c_master_transmit_receive(dev, &reg, 1, rx,
-                                (addr <= 0x27) ? 1 : 2, pdMS_TO_TICKS(50));
+                                (addr <= 0x27) ? 1 : 2, 50);
 
             if (ret == ESP_OK) {
                 consecutive_fails = 0;  /* reset sur succes */
@@ -146,17 +146,27 @@ void bmu_i2c_record_success(void)
     s_consecutive_failures.store(0);
 }
 
-void bmu_i2c_record_failure(void)
+/* Vrai quand le seuil d'échecs consécutifs est atteint. */
+static bool count_failure(void)
 {
     int count = ++s_consecutive_failures;
-    if (count >= BMU_I2C_RECOVERY_THRESHOLD) {
-        ESP_LOGW(TAG, "I2C: %d echecs consecutifs — recovery bus", count);
-        bmu_i2c_bus_recover();
-        s_consecutive_failures.store(0);
-    }
+    if (count < BMU_I2C_RECOVERY_THRESHOLD) return false;
+    ESP_LOGW(TAG, "I2C: %d echecs consecutifs — recovery bus", count);
+    s_consecutive_failures.store(0);
+    return true;
 }
 
-esp_err_t bmu_i2c_bus_recover(void)
+void bmu_i2c_record_failure(void)
+{
+    if (count_failure()) bmu_i2c_bus_recover();
+}
+
+void bmu_i2c_record_failure_locked(void)
+{
+    if (count_failure()) bmu_i2c_bus_recover_locked();
+}
+
+esp_err_t bmu_i2c_bus_recover_locked(void)
 {
     /* Utiliser uniquement i2c_master_bus_reset() du driver ESP-IDF.
      * L'ancien fallback bit-bang (gpio_config) detachait les pins du
@@ -169,6 +179,18 @@ esp_err_t bmu_i2c_bus_recover(void)
     } else {
         ESP_LOGE(TAG, "I2C bus reset FAILED: %s", esp_err_to_name(ret));
     }
+    return ret;
+}
+
+esp_err_t bmu_i2c_bus_recover(void)
+{
+    esp_err_t ret = bmu_i2c_lock();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "I2C bus reset abandonne : verrou indisponible");
+        return ret;
+    }
+    ret = bmu_i2c_bus_recover_locked();
+    bmu_i2c_unlock();
     return ret;
 }
 

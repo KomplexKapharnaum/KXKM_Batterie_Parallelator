@@ -18,6 +18,9 @@ static TaskHandle_t        s_task = NULL;
 static bool                s_initialized = false;
 static uint8_t             s_ina_miss[BMU_MAX_BATTERIES];
 static uint8_t             s_tca_miss[BMU_MAX_TCA];
+/* Configuration relue fausse : voie tenue coupée jusqu'à une relecture juste. */
+static bool                s_ina_cfg_bad[BMU_MAX_BATTERIES];
+static bool                s_tca_cfg_bad[BMU_MAX_TCA];
 
 esp_err_t bmu_hotplug_init(const bmu_hotplug_cfg_t *cfg)
 {
@@ -26,6 +29,8 @@ esp_err_t bmu_hotplug_init(const bmu_hotplug_cfg_t *cfg)
     memset(&s_stats, 0, sizeof(s_stats));
     memset(s_ina_miss, 0, sizeof(s_ina_miss));
     memset(s_tca_miss, 0, sizeof(s_tca_miss));
+    memset(s_ina_cfg_bad, 0, sizeof(s_ina_cfg_bad));
+    memset(s_tca_cfg_bad, 0, sizeof(s_tca_cfg_bad));
     s_initialized = true;
     ESP_LOGI(TAG, "Hotplug initialized — interval %ds", CONFIG_BMU_I2C_HOTPLUG_INTERVAL_S);
     return ESP_OK;
@@ -70,7 +75,7 @@ void bmu_hotplug_get_stats(bmu_hotplug_stats_t *stats)
 
 static bool probe(uint8_t addr)
 {
-    return bmu_i2c_probe(s_cfg.bus, addr, pdMS_TO_TICKS(20)) == ESP_OK;
+    return bmu_i2c_probe(s_cfg.bus, addr, 20) == ESP_OK;
 }
 
 static bool ina_known(int i)
@@ -139,12 +144,66 @@ static bool probe_known_devices(void)
     return true;
 }
 
-/** Cut a channel as soon as its sensor or expander misses one probe. */
+/** Cut a channel as soon as its sensor or expander misses one probe or reads
+ *  back a wrong configuration. */
 static void apply_holds(void)
 {
     for (int i = 0; i < *s_cfg.nb_ina; i++) {
         bmu_protection_set_channel_hold(s_cfg.prot, i,
-                                        s_ina_miss[i] > 0 || s_tca_miss[i / 4] > 0);
+                                        s_ina_miss[i] > 0 || s_tca_miss[i / 4] > 0 ||
+                                        s_ina_cfg_bad[i] || s_tca_cfg_bad[i / 4]);
+    }
+}
+
+/** Seul un écart (ESP_ERR_INVALID_RESPONSE) confirmé par une relecture
+ *  immédiate pose le maintien, seule une relecture juste le lève. Une lecture
+ *  ratée ne change rien : sondages et santé INA traitent la communication. */
+template <typename Verify>
+static void judge_config(bool *cfg_bad, Verify verify)
+{
+    const esp_err_t ret = verify();
+    if (ret == ESP_OK) {
+        *cfg_bad = false;
+    } else if (ret == ESP_ERR_INVALID_RESPONSE && verify() == ESP_ERR_INVALID_RESPONSE) {
+        *cfg_bad = true;
+    }
+}
+
+/** Relit la configuration des composants qui répondent. */
+static void verify_known_devices(void)
+{
+    for (int i = 0; i < INA_SLOTS; i++) {
+        if (!ina_known(i) || s_ina_miss[i] > 0) continue;
+        vTaskDelay(pdMS_TO_TICKS(2));
+        judge_config(&s_ina_cfg_bad[i], [i] { return bmu_ina237_verify_config(&s_cfg.ina_devices[i]); });
+    }
+    for (int b = 0; b < BMU_MAX_TCA; b++) {
+        if (!tca_known(b) || s_tca_miss[b] > 0) continue;
+        vTaskDelay(pdMS_TO_TICKS(2));
+        judge_config(&s_tca_cfg_bad[b], [b] { return bmu_tca9535_verify_config(&s_cfg.tca_devices[b]); });
+    }
+}
+
+/** Réécrit la configuration des composants fautifs, voies déjà coupées. La
+ *  levée attend la relecture du balayage suivant : l'INA237 a alors refait une
+ *  conversion à la bonne échelle. */
+static void reconfigure_bad_devices(void)
+{
+    for (int i = 0; i < INA_SLOTS; i++) {
+        if (!s_ina_cfg_bad[i] || !ina_known(i)) continue;
+        ESP_LOGE(TAG, "INA237 @ 0x%02X: configuration perdue — voie %d coupée",
+                 s_cfg.ina_devices[i].addr, i + 1);
+        if (bmu_ina237_reconfigure(&s_cfg.ina_devices[i]) != ESP_OK) {
+            ESP_LOGE(TAG, "INA237 @ 0x%02X: reconfiguration refusée", s_cfg.ina_devices[i].addr);
+        }
+    }
+    for (int b = 0; b < BMU_MAX_TCA; b++) {
+        if (!s_tca_cfg_bad[b] || !tca_known(b)) continue;
+        ESP_LOGE(TAG, "TCA9535 @ 0x%02X: configuration ou sorties fausses — carte %d coupée",
+                 s_cfg.tca_devices[b].addr, b);
+        if (bmu_tca9535_reconfigure(&s_cfg.tca_devices[b]) != ESP_OK) {
+            ESP_LOGE(TAG, "TCA9535 @ 0x%02X: réinitialisation refusée", s_cfg.tca_devices[b].addr);
+        }
     }
 }
 
@@ -161,6 +220,7 @@ static int remove_gone_ina(void)
         memset(slot, 0, sizeof(*slot));
         bmu_i2c_unlock();
         s_ina_miss[i] = 0;
+        s_ina_cfg_bad[i] = false;
         bmu_protection_channel_changed(s_cfg.prot, i);
         removed++;
     }
@@ -178,6 +238,7 @@ static int remove_gone_tca(void)
                  s_cfg.tca_devices[b].addr, b);
         s_cfg.tca_devices[b].lost = true;
         s_tca_miss[b] = 0;
+        s_tca_cfg_bad[b] = false; /* réinitialisé à son retour */
         for (int ch = 0; ch < BMU_TCA_CHANNELS_PER_DEVICE; ch++) {
             bmu_protection_channel_changed(s_cfg.prot, b * BMU_TCA_CHANNELS_PER_DEVICE + ch);
         }
@@ -323,7 +384,9 @@ void bmu_hotplug_scan_once(void)
     }
 
     /* Phase 1: cut, then remove devices that stopped responding */
+    verify_known_devices();
     apply_holds();
+    reconfigure_bad_devices();
     /* Une carte retirée ou revenue est publiée d'un bloc : la validité de la
      * topologie n'est réévaluée qu'à la fin de chaque phase. */
     bmu_protection_topology_update_begin(s_cfg.prot);

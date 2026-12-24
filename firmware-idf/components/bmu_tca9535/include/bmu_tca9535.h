@@ -46,6 +46,8 @@ typedef struct {
     uint8_t                 out_p0; /* cache local du registre Output Port 0  */
     uint8_t                 out_p1; /* cache local du registre Output Port 1  */
     uint8_t                 p0_unconfirmed; /* bits dont la dernière écriture a échoué */
+    uint8_t                 p0_off_pending; /* OFF demandé et non confirmé : toute
+                                             * écriture du port garde ces bits à 0 */
     bool                    lost;   /* ne répond plus au hotplug ; handle gardé
                                      * pour continuer à demander la coupure    */
 } bmu_tca9535_handle_t;
@@ -86,12 +88,46 @@ esp_err_t bmu_tca9535_init(i2c_master_bus_handle_t bus,
                            uint8_t                 addr,
                            bmu_tca9535_handle_t   *handle);
 
+/**
+ * @brief Coupure à l'aveugle, sans scan préalable : écrit « toutes sorties à 0 »
+ * sur le port de commande des adresses 0x20 à 0x27. Les NACK sont ignorés.
+ *
+ * @param bus Handle du bus I2C maitre
+ * @return nombre d'adresses qui ont acquitté
+ */
+int bmu_tca9535_blind_all_off(i2c_master_bus_handle_t bus);
+
+/**
+ * @brief Première coupure du démarrage : tant qu'aucun TCA9535 n'acquitte,
+ * refait une passe, 3 au plus, espacées de 30 ms.
+ * @return nombre d'acquittements de la dernière passe
+ */
+int bmu_tca9535_blind_all_off_retry(i2c_master_bus_handle_t bus);
+
+/**
+ * @brief Relit les directions des deux ports, puis le registre de sortie du
+ * port de commande contre le cache.
+ * @return ESP_ERR_INVALID_RESPONSE pour un écart relu (broches revenues en
+ *         entrée, sortie changée à l'insu du cache), et lui seul ; tout autre
+ *         code : la vérification n'a pas pu être faite.
+ */
+esp_err_t bmu_tca9535_verify_config(bmu_tca9535_handle_t *handle);
+
+/**
+ * @brief Réinitialise sur le handle existant : sorties à 0 puis directions.
+ */
+esp_err_t bmu_tca9535_reconfigure(bmu_tca9535_handle_t *handle);
+
 /* --------------------------------------------------------------------------
  * Commandes batterie
  * -------------------------------------------------------------------------- */
 
 /**
  * @brief Active ou desactive le switch MOSFET d'une voie batterie.
+ *
+ * ESP_OK signifie que la relecture du registre de sortie concorde (ou que la
+ * voie était déjà confirmée dans cet état). ESP_ERR_INVALID_RESPONSE : la
+ * relecture diffère.
  *
  * Mapping PCB (numeros inverses) :
  *   channel 0 (bat1) → P0.3

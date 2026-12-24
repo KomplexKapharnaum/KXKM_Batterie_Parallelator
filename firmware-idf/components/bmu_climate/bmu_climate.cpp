@@ -51,7 +51,7 @@ static esp_err_t aht30_send_init(void)
     uint8_t cmd[3] = { AHT30_CMD_INIT, 0x08, 0x00 };
 
     if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
-    esp_err_t ret = i2c_master_transmit(s_dev, cmd, sizeof(cmd), pdMS_TO_TICKS(50));
+    esp_err_t ret = i2c_master_transmit(s_dev, cmd, sizeof(cmd), 50);
     bmu_i2c_unlock();
 
     if (ret != ESP_OK) {
@@ -72,7 +72,7 @@ static esp_err_t aht30_trigger_and_read(float *temperature_c, float *humidity_pc
     uint8_t cmd[3] = { AHT30_CMD_MEASURE, 0x33, 0x00 };
 
     if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
-    esp_err_t ret = i2c_master_transmit(s_dev, cmd, sizeof(cmd), pdMS_TO_TICKS(50));
+    esp_err_t ret = i2c_master_transmit(s_dev, cmd, sizeof(cmd), 50);
     bmu_i2c_unlock();
 
     if (ret != ESP_OK) {
@@ -87,7 +87,7 @@ static esp_err_t aht30_trigger_and_read(float *temperature_c, float *humidity_pc
     /* Lire 7 octets */
     uint8_t data[7] = {};
     if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
-    ret = i2c_master_receive(s_dev, data, sizeof(data), pdMS_TO_TICKS(50));
+    ret = i2c_master_receive(s_dev, data, sizeof(data), 50);
     bmu_i2c_unlock();
 
     if (ret != ESP_OK) {

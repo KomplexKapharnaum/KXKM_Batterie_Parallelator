@@ -8,33 +8,38 @@
  *   - 8 LEDs (4×rouge + 4×vert) (Port 1, bits 7-0)
  *
  * Les registres Output sont cachés localement pour éviter les
- * read-modify-write sur le bus I2C.
+ * read-modify-write sur le bus I2C. Toute écriture de port se fait sous
+ * bmu_i2c_lock() (lecture du cache, écriture, relecture) et le cache n'est
+ * validé que si la relecture concorde.
  */
 
 #include "bmu_tca9535.h"
 #include "bmu_i2c.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_log.h"
 #include <string.h>
+
+#define TCA9535_TIMEOUT_MS 50
+#define TCA9535_BLIND_OFF_PASSES   3
+#define TCA9535_BLIND_OFF_RETRY_MS 30
 
 static const char *TAG = "bmu_tca9535";
 
 /* ========================================================================
- * Helpers I2C bas niveau
+ * Helpers I2C bas niveau — l'appelant tient bmu_i2c_lock() (non récursif)
  * ======================================================================== */
 
 /**
  * Ecriture d'un octet dans un registre du TCA9535.
  * Protocole : START | ADDR+W | reg | data | STOP
  */
-static esp_err_t tca9535_write_reg8(i2c_master_dev_handle_t dev,
-                                    uint8_t reg, uint8_t data)
+static esp_err_t tca9535_write_reg8_locked(i2c_master_dev_handle_t dev,
+                                           uint8_t reg, uint8_t data)
 {
-    if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
     uint8_t buf[2] = { reg, data };
-    esp_err_t ret = i2c_master_transmit(dev, buf, sizeof(buf), pdMS_TO_TICKS(50));
-    if (ret == ESP_OK) bmu_i2c_record_success(); else bmu_i2c_record_failure();
-    bmu_i2c_unlock();
+    esp_err_t ret = i2c_master_transmit(dev, buf, sizeof(buf), TCA9535_TIMEOUT_MS);
+    if (ret == ESP_OK) bmu_i2c_record_success(); else bmu_i2c_record_failure_locked();
     return ret;
 }
 
@@ -42,15 +47,13 @@ static esp_err_t tca9535_write_reg8(i2c_master_dev_handle_t dev,
  * Ecriture de deux octets consecutifs (Port0 + Port1) via auto-increment.
  * Protocole : START | ADDR+W | reg | data_p0 | data_p1 | STOP
  */
-static esp_err_t tca9535_write_reg16(i2c_master_dev_handle_t dev,
-                                     uint8_t reg,
-                                     uint8_t data_p0, uint8_t data_p1)
+static esp_err_t tca9535_write_reg16_locked(i2c_master_dev_handle_t dev,
+                                            uint8_t reg,
+                                            uint8_t data_p0, uint8_t data_p1)
 {
-    if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
     uint8_t buf[3] = { reg, data_p0, data_p1 };
-    esp_err_t ret = i2c_master_transmit(dev, buf, sizeof(buf), pdMS_TO_TICKS(50));
-    if (ret == ESP_OK) bmu_i2c_record_success(); else bmu_i2c_record_failure();
-    bmu_i2c_unlock();
+    esp_err_t ret = i2c_master_transmit(dev, buf, sizeof(buf), TCA9535_TIMEOUT_MS);
+    if (ret == ESP_OK) bmu_i2c_record_success(); else bmu_i2c_record_failure_locked();
     return ret;
 }
 
@@ -58,13 +61,30 @@ static esp_err_t tca9535_write_reg16(i2c_master_dev_handle_t dev,
  * Lecture d'un octet depuis un registre du TCA9535.
  * Protocole : START | ADDR+W | reg | RESTART | ADDR+R | data | STOP
  */
-static esp_err_t tca9535_read_reg8(i2c_master_dev_handle_t dev,
-                                   uint8_t reg, uint8_t *data)
+static esp_err_t tca9535_read_reg8_locked(i2c_master_dev_handle_t dev,
+                                          uint8_t reg, uint8_t *data)
 {
-    if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
-    esp_err_t ret = i2c_master_transmit_receive(dev, &reg, 1, data, 1, pdMS_TO_TICKS(50));
-    if (ret == ESP_OK) bmu_i2c_record_success(); else bmu_i2c_record_failure();
-    bmu_i2c_unlock();
+    esp_err_t ret = i2c_master_transmit_receive(dev, &reg, 1, data, 1, TCA9535_TIMEOUT_MS);
+    if (ret == ESP_OK) bmu_i2c_record_success(); else bmu_i2c_record_failure_locked();
+    return ret;
+}
+
+/** Relit un registre et le compare à la valeur attendue. */
+static esp_err_t tca9535_expect_reg8_locked(i2c_master_dev_handle_t dev,
+                                            uint8_t reg, uint8_t expected)
+{
+    uint8_t value = 0;
+    esp_err_t ret = tca9535_read_reg8_locked(dev, reg, &value);
+    /* ESP_ERR_INVALID_RESPONSE est réservé à un écart relu. */
+    if (ret != ESP_OK) return ret == ESP_ERR_INVALID_RESPONSE ? ESP_FAIL : ret;
+    return (value == expected) ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+}
+
+static esp_err_t tca9535_expect_pair_locked(i2c_master_dev_handle_t dev, uint8_t reg,
+                                            uint8_t port0, uint8_t port1)
+{
+    esp_err_t ret = tca9535_expect_reg8_locked(dev, reg, port0);
+    if (ret == ESP_OK) ret = tca9535_expect_reg8_locked(dev, (uint8_t)(reg + 1), port1);
     return ret;
 }
 
@@ -72,36 +92,42 @@ static esp_err_t tca9535_read_reg8(i2c_master_dev_handle_t dev,
  * Initialisation
  * ======================================================================== */
 
-/**
- * Configure un TCA9535 : directions + sorties a LOW.
- * Appelé par init et scan_init.
- */
-static esp_err_t tca9535_configure(bmu_tca9535_handle_t *handle)
+/** Sorties à 0 relues, puis directions relues. L'appelant tient le verrou. */
+static esp_err_t tca9535_configure_locked(bmu_tca9535_handle_t *handle)
 {
     esp_err_t ret;
 
     /* --- Forcer toutes les sorties a LOW avant de configurer la direction ---
      * Cela evite toute impulsion transitoire lors du passage en mode output.
      * On ecrit Output Port 0 et Output Port 1 en une seule transaction.
+     * Jusqu'à confirmation, rien n'est tenu pour acquis sur le port 0.
      */
-    handle->out_p0 = 0x00;
-    handle->out_p1 = 0x00;
-    ret = tca9535_write_reg16(handle->dev,
-                              TCA9535_REG_OUTPUT_PORT0,
-                              handle->out_p0, handle->out_p1);
+    handle->p0_unconfirmed = 0x0F;
+    handle->p0_off_pending = 0x0F;
+    ret = tca9535_write_reg16_locked(handle->dev, TCA9535_REG_OUTPUT_PORT0, 0x00, 0x00);
+    if (ret == ESP_OK) {
+        ret = tca9535_expect_pair_locked(handle->dev, TCA9535_REG_OUTPUT_PORT0, 0x00, 0x00);
+    }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Erreur ecriture Output Ports @ 0x%02X : %s",
                  handle->addr, esp_err_to_name(ret));
         return ret;
     }
+    handle->out_p0 = 0x00;
+    handle->out_p1 = 0x00;
+    handle->p0_unconfirmed = 0;
+    handle->p0_off_pending = 0;
 
     /* --- Configurer les directions ---
      * Port 0 : 0xF0 = bits 7-4 input (alertes), bits 3-0 output (switches)
      * Port 1 : 0x00 = tout en output (LEDs)
      */
-    ret = tca9535_write_reg16(handle->dev,
-                              TCA9535_REG_CONFIG_PORT0,
-                              BMU_TCA_CONFIG_PORT0, BMU_TCA_CONFIG_PORT1);
+    ret = tca9535_write_reg16_locked(handle->dev, TCA9535_REG_CONFIG_PORT0,
+                                     BMU_TCA_CONFIG_PORT0, BMU_TCA_CONFIG_PORT1);
+    if (ret == ESP_OK) {
+        ret = tca9535_expect_pair_locked(handle->dev, TCA9535_REG_CONFIG_PORT0,
+                                         BMU_TCA_CONFIG_PORT0, BMU_TCA_CONFIG_PORT1);
+    }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Erreur ecriture Config Ports @ 0x%02X : %s",
                  handle->addr, esp_err_to_name(ret));
@@ -109,9 +135,7 @@ static esp_err_t tca9535_configure(bmu_tca9535_handle_t *handle)
     }
 
     /* Pas d'inversion de polarite */
-    ret = tca9535_write_reg16(handle->dev,
-                              TCA9535_REG_POLARITY_INV0,
-                              0x00, 0x00);
+    ret = tca9535_write_reg16_locked(handle->dev, TCA9535_REG_POLARITY_INV0, 0x00, 0x00);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Erreur ecriture Polarity @ 0x%02X : %s",
                  handle->addr, esp_err_to_name(ret));
@@ -121,6 +145,40 @@ static esp_err_t tca9535_configure(bmu_tca9535_handle_t *handle)
     ESP_LOGI(TAG, "TCA9535 @ 0x%02X configure (P0=0x%02X, P1=0x%02X)",
              handle->addr, BMU_TCA_CONFIG_PORT0, BMU_TCA_CONFIG_PORT1);
     return ESP_OK;
+}
+
+esp_err_t bmu_tca9535_reconfigure(bmu_tca9535_handle_t *handle)
+{
+    if (handle == NULL) return ESP_ERR_INVALID_ARG;
+    if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
+    esp_err_t ret = (handle->dev == NULL) ? ESP_ERR_INVALID_STATE
+                                          : tca9535_configure_locked(handle);
+    bmu_i2c_unlock();
+    return ret;
+}
+
+/** Bits de commande confirmés du registre de sortie contre le cache. Les bits
+ *  d'une écriture non confirmée sont inconnus : ils ne sont pas jugés. */
+static esp_err_t tca9535_check_outputs_locked(const bmu_tca9535_handle_t *handle)
+{
+    uint8_t value = 0;
+    esp_err_t ret = tca9535_read_reg8_locked(handle->dev, TCA9535_REG_OUTPUT_PORT0, &value);
+    if (ret != ESP_OK) return ret == ESP_ERR_INVALID_RESPONSE ? ESP_FAIL : ret;
+    const uint8_t known = (uint8_t)(0x0F & ~handle->p0_unconfirmed);
+    return ((value ^ handle->out_p0) & known) ? ESP_ERR_INVALID_RESPONSE : ESP_OK;
+}
+
+esp_err_t bmu_tca9535_verify_config(bmu_tca9535_handle_t *handle)
+{
+    if (handle == NULL) return ESP_ERR_INVALID_ARG;
+    if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
+    esp_err_t ret = (handle->dev == NULL)
+        ? ESP_ERR_INVALID_STATE
+        : tca9535_expect_pair_locked(handle->dev, TCA9535_REG_CONFIG_PORT0,
+                                     BMU_TCA_CONFIG_PORT0, BMU_TCA_CONFIG_PORT1);
+    if (ret == ESP_OK) ret = tca9535_check_outputs_locked(handle);
+    bmu_i2c_unlock();
+    return ret;
 }
 
 esp_err_t bmu_tca9535_init(i2c_master_bus_handle_t bus,
@@ -145,7 +203,7 @@ esp_err_t bmu_tca9535_init(i2c_master_bus_handle_t bus,
         return ret;
     }
 
-    ret = tca9535_configure(handle);
+    ret = bmu_tca9535_reconfigure(handle);
     if (ret != ESP_OK) {
         i2c_master_bus_rm_device(handle->dev);
         handle->dev = NULL;
@@ -179,7 +237,11 @@ esp_err_t bmu_tca9535_scan_init(i2c_master_bus_handle_t bus,
         }
 
         uint8_t dummy;
-        ret = tca9535_read_reg8(dev, TCA9535_REG_INPUT_PORT0, &dummy);
+        ret = ESP_ERR_TIMEOUT;
+        if (bmu_i2c_lock() == ESP_OK) {
+            ret = tca9535_read_reg8_locked(dev, TCA9535_REG_INPUT_PORT0, &dummy);
+            bmu_i2c_unlock();
+        }
         if (ret != ESP_OK) {
             /* Device non present a cette adresse — liberer le handle et continuer */
             i2c_master_bus_rm_device(dev);
@@ -193,7 +255,7 @@ esp_err_t bmu_tca9535_scan_init(i2c_master_bus_handle_t bus,
         h->dev  = dev;
         h->addr = addr;
 
-        ret = tca9535_configure(h);
+        ret = bmu_tca9535_reconfigure(h);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "TCA9535 @ 0x%02X detecte mais erreur de configuration", addr);
             i2c_master_bus_rm_device(dev);
@@ -207,6 +269,39 @@ esp_err_t bmu_tca9535_scan_init(i2c_master_bus_handle_t bus,
 
     ESP_LOGI(TAG, "Scan termine : %u TCA9535 trouves", *found);
     return (*found > 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+int bmu_tca9535_blind_all_off(i2c_master_bus_handle_t bus)
+{
+    int acked = 0;
+    for (uint8_t i = 0; i < TCA9535_MAX_DEVICES; i++) {
+        const uint8_t addr = (uint8_t)(TCA9535_BASE_ADDR + i);
+        if (bmu_i2c_lock() != ESP_OK) {
+            ESP_LOGE(TAG, "Coupure aveugle @ 0x%02X : verrou I2C indisponible", addr);
+            continue;
+        }
+        i2c_master_dev_handle_t dev = NULL;
+        if (bmu_i2c_add_device(bus, addr, &dev) == ESP_OK) {
+            /* Sans record_failure : un NACK est attendu aux adresses vides. */
+            const uint8_t buf[2] = { TCA9535_REG_OUTPUT_PORT0, 0x00 };
+            if (i2c_master_transmit(dev, buf, sizeof(buf), TCA9535_TIMEOUT_MS) == ESP_OK) acked++;
+            i2c_master_bus_rm_device(dev);
+        }
+        bmu_i2c_unlock();
+    }
+    ESP_LOGI(TAG, "Coupure aveugle : %d TCA9535 ont acquitte", acked);
+    return acked;
+}
+
+int bmu_tca9535_blind_all_off_retry(i2c_master_bus_handle_t bus)
+{
+    int acked = 0;
+    for (int pass = 0; pass < TCA9535_BLIND_OFF_PASSES; pass++) {
+        if (pass > 0) vTaskDelay(pdMS_TO_TICKS(TCA9535_BLIND_OFF_RETRY_MS));
+        acked = bmu_tca9535_blind_all_off(bus);
+        if (acked > 0) break;
+    }
+    return acked;
 }
 
 /* ========================================================================
@@ -237,6 +332,47 @@ static inline uint8_t alert_bit(uint8_t channel)
     return (uint8_t)(7 - channel);
 }
 
+/** Appelant : verrou tenu. */
+static esp_err_t switch_battery_locked(bmu_tca9535_handle_t *handle,
+                                       uint8_t channel, bool on)
+{
+    if (handle->dev == NULL) return ESP_ERR_INVALID_STATE;
+
+    const uint8_t mask = (uint8_t)(1 << switch_bit(channel));
+    const bool current_state = (handle->out_p0 & mask) != 0;
+    /* Après un échec d'écriture, l'état réel de la sortie est inconnu : le
+     * cache ne suffit plus pour sauter l'écriture. */
+    if (current_state == on && !(handle->p0_unconfirmed & mask)) {
+        return ESP_OK;
+    }
+
+    if (on) handle->p0_off_pending &= (uint8_t)~mask;
+    else    handle->p0_off_pending |= mask;
+
+    /* Calculer la valeur désirée, écrire, relire, et ne valider le cache que si
+     * la relecture concorde (audit H8). Une coupure restée sans confirmation
+     * n'est pas défaite par la commande d'une autre voie. */
+    uint8_t desired_p0 = on ? (uint8_t)(handle->out_p0 | mask)
+                            : (uint8_t)(handle->out_p0 & ~mask);
+    desired_p0 &= (uint8_t)~handle->p0_off_pending;
+
+    esp_err_t ret = tca9535_write_reg8_locked(handle->dev,
+                                              TCA9535_REG_OUTPUT_PORT0, desired_p0);
+    if (ret == ESP_OK) {
+        ret = tca9535_expect_reg8_locked(handle->dev, TCA9535_REG_OUTPUT_PORT0, desired_p0);
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Erreur switch batterie ch%u @ 0x%02X : %s",
+                 channel, handle->addr, esp_err_to_name(ret));
+        handle->p0_unconfirmed |= mask;
+        return ret;
+    }
+    handle->out_p0 = desired_p0;
+    handle->p0_unconfirmed = 0; /* le port entier vient d'être écrit */
+    handle->p0_off_pending = 0;
+    return ESP_OK;
+}
+
 esp_err_t bmu_tca9535_switch_battery(bmu_tca9535_handle_t *handle,
                                      uint8_t               channel,
                                      bool                  on)
@@ -244,43 +380,17 @@ esp_err_t bmu_tca9535_switch_battery(bmu_tca9535_handle_t *handle,
     if (handle == NULL || channel >= BMU_TCA_CHANNELS_PER_DEVICE) {
         return ESP_ERR_INVALID_ARG;
     }
-
-    uint8_t bit = switch_bit(channel);
-    const bool current_state = (handle->out_p0 & (1 << bit)) != 0;
-    /* Après un échec d'écriture, l'état réel de la sortie est inconnu : le
-     * cache ne suffit plus pour sauter l'écriture. */
-    if (current_state == on && !(handle->p0_unconfirmed & (1 << bit))) {
-        return ESP_OK;
-    }
-
-    /* Calculer la valeur désirée, écrire, et ne valider le cache qu'après
-     * succès I2C (audit H8) — sinon un write échoué laisse out_p0 incohérent
-     * avec le matériel et fausse les commandes MOSFET suivantes. */
-    uint8_t desired_p0 = on ? (uint8_t)(handle->out_p0 | (1 << bit))
-                            : (uint8_t)(handle->out_p0 & ~(1 << bit));
-
-    esp_err_t ret = tca9535_write_reg8(handle->dev,
-                                       TCA9535_REG_OUTPUT_PORT0,
-                                       desired_p0);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Erreur switch batterie ch%u @ 0x%02X : %s",
-                 channel, handle->addr, esp_err_to_name(ret));
-        handle->p0_unconfirmed |= (uint8_t)(1 << bit);
-        return ret;
-    }
-    handle->out_p0 = desired_p0;
-    handle->p0_unconfirmed = 0; /* le port entier vient d'être écrit */
-    return ESP_OK;
+    if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
+    esp_err_t ret = switch_battery_locked(handle, channel, on);
+    bmu_i2c_unlock();
+    return ret;
 }
 
-esp_err_t bmu_tca9535_set_led(bmu_tca9535_handle_t *handle,
-                              uint8_t               channel,
-                              bool                  red,
-                              bool                  green)
+/** Appelant : verrou tenu. */
+static esp_err_t set_led_locked(bmu_tca9535_handle_t *handle,
+                                uint8_t channel, bool red, bool green)
 {
-    if (handle == NULL || channel >= BMU_TCA_CHANNELS_PER_DEVICE) {
-        return ESP_ERR_INVALID_ARG;
-    }
+    if (handle->dev == NULL) return ESP_ERR_INVALID_STATE;
 
     /* Mapping LED : channel N → red = bit (2*N), green = bit (2*N + 1) */
     uint8_t red_bit   = (uint8_t)(channel * 2);
@@ -303,16 +413,32 @@ esp_err_t bmu_tca9535_set_led(bmu_tca9535_handle_t *handle,
         return ESP_OK;  /* no-op : LED deja dans cet etat */
     }
 
-    esp_err_t ret = tca9535_write_reg8(handle->dev,
-                                       TCA9535_REG_OUTPUT_PORT1,
-                                       desired_p1);
+    esp_err_t ret = tca9535_write_reg8_locked(handle->dev,
+                                              TCA9535_REG_OUTPUT_PORT1, desired_p1);
+    if (ret == ESP_OK) {
+        ret = tca9535_expect_reg8_locked(handle->dev, TCA9535_REG_OUTPUT_PORT1, desired_p1);
+    }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Erreur LED ch%u @ 0x%02X : %s",
                  channel, handle->addr, esp_err_to_name(ret));
     } else {
-        /* Mettre a jour le cache seulement apres ecriture reussie */
+        /* Mettre a jour le cache seulement apres ecriture confirmée */
         handle->out_p1 = desired_p1;
     }
+    return ret;
+}
+
+esp_err_t bmu_tca9535_set_led(bmu_tca9535_handle_t *handle,
+                              uint8_t               channel,
+                              bool                  red,
+                              bool                  green)
+{
+    if (handle == NULL || channel >= BMU_TCA_CHANNELS_PER_DEVICE) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
+    esp_err_t ret = set_led_locked(handle, channel, red, green);
+    bmu_i2c_unlock();
     return ret;
 }
 
@@ -324,10 +450,12 @@ esp_err_t bmu_tca9535_read_alert(bmu_tca9535_handle_t *handle,
         return ESP_ERR_INVALID_ARG;
     }
 
-    uint8_t input_p0;
-    esp_err_t ret = tca9535_read_reg8(handle->dev,
-                                      TCA9535_REG_INPUT_PORT0,
-                                      &input_p0);
+    uint8_t input_p0 = 0;
+    if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
+    esp_err_t ret = (handle->dev == NULL)
+        ? ESP_ERR_INVALID_STATE
+        : tca9535_read_reg8_locked(handle->dev, TCA9535_REG_INPUT_PORT0, &input_p0);
+    bmu_i2c_unlock();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Erreur lecture alerte ch%u @ 0x%02X : %s",
                  channel, handle->addr, esp_err_to_name(ret));
@@ -341,26 +469,40 @@ esp_err_t bmu_tca9535_read_alert(bmu_tca9535_handle_t *handle,
     return ESP_OK;
 }
 
-esp_err_t bmu_tca9535_all_off(bmu_tca9535_handle_t *handle)
+/** Appelant : verrou tenu. */
+static esp_err_t all_off_locked(bmu_tca9535_handle_t *handle)
 {
-    if (handle == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
+    if (handle->dev == NULL) return ESP_ERR_INVALID_STATE;
 
     /* Ecriture bulk des deux ports en une transaction ; le cache n'est validé
-     * qu'après succès, sinon l'ordre OFF ne serait jamais réessayé. */
-    esp_err_t ret = tca9535_write_reg16(handle->dev,
-                                        TCA9535_REG_OUTPUT_PORT0,
-                                        0x00, 0x00);
+     * qu'après relecture, sinon l'ordre OFF ne serait jamais réessayé. */
+    esp_err_t ret = tca9535_write_reg16_locked(handle->dev,
+                                               TCA9535_REG_OUTPUT_PORT0, 0x00, 0x00);
+    if (ret == ESP_OK) {
+        ret = tca9535_expect_pair_locked(handle->dev, TCA9535_REG_OUTPUT_PORT0, 0x00, 0x00);
+    }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Erreur all_off @ 0x%02X : %s",
                  handle->addr, esp_err_to_name(ret));
         handle->p0_unconfirmed = 0x0F;
+        handle->p0_off_pending = 0x0F;
         return ret;
     }
     handle->out_p0 = 0x00;
     handle->out_p1 = 0x00;
     handle->p0_unconfirmed = 0;
+    handle->p0_off_pending = 0;
+    return ret;
+}
+
+esp_err_t bmu_tca9535_all_off(bmu_tca9535_handle_t *handle)
+{
+    if (handle == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (bmu_i2c_lock() != ESP_OK) return ESP_ERR_TIMEOUT;
+    esp_err_t ret = all_off_locked(handle);
+    bmu_i2c_unlock();
     return ret;
 }
 

@@ -46,17 +46,20 @@ $(BUILD)/test_ble_soh: test_ble_soh/main/test_ble_soh.cpp download_unity
 # EXTRA_CXXFLAGS=-DTEST_MAX_CURRENT_A=10.0f rejoue l'ancienne échelle.
 OC_GEN = $(BUILD)/overcurrent
 OC_INC = -Itest_overcurrent/stubs -I$(OC_GEN) \
-         $(foreach c,types config ina237 protection tca9535 balancer rint i2c i2c_bitbang i2c_hotplug,-I../components/bmu_$(c)/include)
+         $(foreach c,types config ina237 protection tca9535 balancer rint i2c i2c_bitbang i2c_hotplug climate,-I../components/bmu_$(c)/include)
 OC_SRC = test_overcurrent/main/test_overcurrent.cpp \
+         ../components/bmu_i2c/bmu_i2c.cpp \
+         ../components/bmu_climate/bmu_climate.cpp \
+         ../components/bmu_rint/bmu_rint.cpp \
          ../components/bmu_ina237/bmu_ina237.cpp \
          ../components/bmu_tca9535/bmu_tca9535.cpp \
          ../components/bmu_protection/bmu_battery_manager.cpp \
          ../components/bmu_i2c_hotplug/bmu_i2c_hotplug.cpp \
          ../components/bmu_protection/bmu_protection.cpp
 
-$(OC_GEN)/bmu_kconfig.h: ../components/bmu_config/Kconfig
+$(OC_GEN)/bmu_kconfig.h: ../components/bmu_config/Kconfig ../components/bmu_rint/Kconfig
 	@mkdir -p $(OC_GEN)
-	awk '$$1=="config" {n=$$2} $$1=="default" && n!="" && $$2 ~ /^[0-9]+$$/ {print "#define CONFIG_" n " " $$2; n=""}' $< > $@
+	awk '$$1=="config" {n=$$2} $$1=="default" && n!="" && $$2 ~ /^[0-9]+$$/ {print "#define CONFIG_" n " " $$2; n=""}' $^ > $@
 
 $(BUILD)/test_overcurrent: $(OC_SRC) $(OC_GEN)/bmu_kconfig.h download_unity
 	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) -DCONFIG_BMU_I2C_BB_ENABLED=1 -DCONFIG_BMU_I2C_HOTPLUG_INTERVAL_S=10 \

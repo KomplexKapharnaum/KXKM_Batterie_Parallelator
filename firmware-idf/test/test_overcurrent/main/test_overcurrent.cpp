@@ -1,7 +1,8 @@
 /**
- * Test hôte de la chaîne de protection : compile les VRAIS bmu_ina237.cpp,
- * bmu_tca9535.cpp et bmu_protection.cpp. Seuls le matériel (puces INA237 et
- * TCA9535 simulées au niveau registre) et FreeRTOS/ESP-IDF sont remplacés.
+ * Test hôte de la chaîne de protection : compile les VRAIS bmu_i2c.cpp,
+ * bmu_ina237.cpp, bmu_tca9535.cpp, bmu_i2c_hotplug.cpp et bmu_protection.cpp.
+ * Seuls le matériel (puces INA237 et TCA9535 simulées au niveau registre),
+ * le driver i2c_master et FreeRTOS sont remplacés.
  *
  * Modèle INA237 (TI SBOSA20A) : plages ±163,84 / ±40,96 mV (Table 8-1),
  * LSB shunt 5 / 1,25 µV, SHUNT_CAL = 819,2e6 × CURRENT_LSB × R (×4 si
@@ -21,6 +22,8 @@
 #include "bmu_rint.h"
 #include "bmu_battery_manager.h"
 #include "bmu_i2c_hotplug.h"
+#include "bmu_climate.h"
+#include "esp_timer.h"
 #include <cmath>
 #include <cstring>
 
@@ -44,6 +47,9 @@ typedef struct {
     int      fault_reg;   /* registre dont l'écriture est fautive, -1 = aucun */
     int      fault;       /* FAULT_* */
     int      fault_count; /* nombre d'écritures fautives, -1 = toujours */
+    int      read_errors;   /* prochaines lectures en échec */
+    int      read_error;    /* code rendu par ces lectures */
+    int      corrupt_reads; /* prochaines lectures avec un bit faux */
 } fake_ina_t;
 enum { FAULT_NACK, FAULT_LOST, FAULT_CORRUPT };
 static fake_ina_t chip[NB_CHIP];
@@ -54,9 +60,15 @@ typedef struct {
     int     nack_writes;  /* écritures à refuser, -1 = toutes */
     int     late_errors;  /* écritures appliquées mais signalées en échec */
     int     writes;       /* écritures acquittées ou non sur OUTPUT_PORT0 */
+    int     lost_writes;  /* écritures acquittées mais non mémorisées */
+    int     glitches;     /* direction passée en sortie avec la broche à 1 */
+    int     read_errors;  /* prochaines lectures en échec */
+    int     read_error;   /* code rendu par ces lectures */
+    int     corrupt_reads;/* prochaines lectures avec un bit faux */
 } fake_tca_t;
-static fake_tca_t expanders[2];
-static bool tca_on_bus[2];
+#define NB_TCA_ADDR 8
+static fake_tca_t expanders[NB_TCA_ADDR];
+static bool tca_on_bus[NB_TCA_ADDR];
 static bool probe_fails[NB_CHIP]; /* sondage raté, registres encore lisibles */
 #define expander expanders[0]
 
@@ -116,18 +128,33 @@ static esp_err_t chip_write(fake_ina_t *c, uint8_t reg, uint16_t v)
 
 static fake_ina_t *to_chip(i2c_master_dev_handle_t d) { return static_cast<fake_ina_t *>(d); }
 
-esp_err_t bmu_i2c_add_device(i2c_master_bus_handle_t, uint8_t addr, i2c_master_dev_handle_t *dev)
+static int aht30; /* capteur climat : seul son délai de transaction compte */
+
+/* Plus petit délai de transaction vu, en millisecondes. */
+static int min_timeout_ms;
+static void note_timeout(int ms) { if (ms < min_timeout_ms) min_timeout_ms = ms; }
+
+esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t, const i2c_device_config_t *cfg,
+                                    i2c_master_dev_handle_t *dev)
 {
     /* comme ESP-IDF : ajouter un device ne prouve pas qu'il répond */
-    if (addr >= 0x20 && addr < 0x22) { *dev = &expanders[addr - 0x20]; return ESP_OK; }
+    const int addr = cfg->device_address;
+    if (addr >= 0x20 && addr < 0x20 + NB_TCA_ADDR) { *dev = &expanders[addr - 0x20]; return ESP_OK; }
     if (addr >= 0x40 && addr < 0x40 + NB_CHIP) { *dev = &chip[addr - 0x40]; return ESP_OK; }
+    if (addr == 0x38) { *dev = &aht30; return ESP_OK; }
     *dev = NULL;
     return ESP_FAIL;
 }
 esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t) { return ESP_OK; }
 static int tca_index(const void *d)
 {
-    return d == &expanders[0] ? 0 : (d == &expanders[1] ? 1 : -1);
+    for (int b = 0; b < NB_TCA_ADDR; b++) if (d == &expanders[b]) return b;
+    return -1;
+}
+/* Broches de commande réellement pilotées à 1 : sortie à 1 ET en sortie. */
+static uint8_t driven_high(const fake_tca_t *e)
+{
+    return e->reg[TCA9535_REG_OUTPUT_PORT0] & (uint8_t)~e->reg[TCA9535_REG_CONFIG_PORT0] & 0x0F;
 }
 static esp_err_t tca_write(int b, const uint8_t *tx, size_t len)
 {
@@ -138,53 +165,108 @@ static esp_err_t tca_write(int b, const uint8_t *tx, size_t len)
         if (expander_b.nack_writes > 0) expander_b.nack_writes--;
         return ESP_FAIL;
     }
+    if (expander_b.lost_writes > 0) { expander_b.lost_writes--; return ESP_OK; }
     for (size_t k = 1; k < len; k++) expander_b.reg[(tx[0] + k - 1) & 7] = tx[k];
+    if (tx[0] == TCA9535_REG_CONFIG_PORT0 && driven_high(&expander_b)) expander_b.glitches++;
     if (expander_b.late_errors > 0) { expander_b.late_errors--; return ESP_FAIL; }
     return ESP_OK;
 }
-esp_err_t i2c_master_transmit(i2c_master_dev_handle_t d, const uint8_t *tx, size_t len, int)
+esp_err_t i2c_master_transmit(i2c_master_dev_handle_t d, const uint8_t *tx, size_t len, int ms)
 {
+    note_timeout(ms);
+    if (d == &aht30) return ESP_OK;
     if (tca_index(d) >= 0) return tca_write(tca_index(d), tx, len);
     if (!chip_present[to_chip(d) - chip]) return ESP_FAIL;
     return chip_write(to_chip(d), tx[0], (uint16_t)((tx[1] << 8) | tx[2]));
 }
 esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t d, const uint8_t *tx, size_t,
-                                      uint8_t *rx, size_t, int)
+                                      uint8_t *rx, size_t, int ms)
 {
+    note_timeout(ms);
     if (tca_index(d) >= 0) {
+        fake_tca_t &e = expanders[tca_index(d)];
         if (!tca_on_bus[tca_index(d)]) return ESP_FAIL;
-        rx[0] = expanders[tca_index(d)].reg[tx[0] & 7];
+        if (e.read_errors > 0) { e.read_errors--; return e.read_error; }
+        rx[0] = e.reg[tx[0] & 7];
+        if (e.corrupt_reads > 0) { e.corrupt_reads--; rx[0] ^= 0x01; }
         return ESP_OK;
     }
     if (!chip_present[to_chip(d) - chip]) return ESP_FAIL;
-    const uint16_t v = chip_read(to_chip(d), tx[0]);
+    fake_ina_t *c = to_chip(d);
+    if (c->read_errors > 0) { c->read_errors--; return c->read_error; }
+    uint16_t v = chip_read(c, tx[0]);
+    if (c->corrupt_reads > 0) { c->corrupt_reads--; v ^= 0x0001; }
     rx[0] = (uint8_t)(v >> 8);
     rx[1] = (uint8_t)(v & 0xFF);
     return ESP_OK;
 }
+esp_err_t i2c_master_receive(i2c_master_dev_handle_t, uint8_t *rx, size_t len, int ms)
+{
+    note_timeout(ms);
+    memset(rx, 0, len);
+    rx[1] = rx[4] = 0x80;
+    rx[3] = 0x06; /* non occupé, 50 % et 31 °C */
+    return ESP_OK;
+}
+int esp_timer_create(const esp_timer_create_args_t *, esp_timer_handle_t *t) { *t = NULL; return ESP_OK; }
+int esp_timer_start_periodic(esp_timer_handle_t, uint64_t) { return ESP_OK; }
+esp_err_t i2c_master_probe(i2c_master_bus_handle_t, uint16_t addr, int ms)
+{
+    note_timeout(ms);
+    if (addr >= 0x20 && addr < 0x20 + NB_TCA_ADDR) return tca_on_bus[addr - 0x20] ? ESP_OK : ESP_FAIL;
+    if (addr >= 0x40 && addr < 0x40 + NB_CHIP) return (chip_present[addr - 0x40] && !probe_fails[addr - 0x40]) ? ESP_OK : ESP_FAIL;
+    return ESP_FAIL;
+}
 
-/* ── Stubs des autres composants ───────────────────────────────────── */
-esp_err_t bmu_i2c_lock(void) { return ESP_OK; }
-/* Point de préemption : une tâche plus prioritaire peut passer dès qu'un
+/* ── Mutex FreeRTOS simulés ────────────────────────────────────────── */
+struct fake_mutex_t { bool held; };
+static fake_mutex_t *last_mutex, *i2c_mutex;
+static int double_takes;
+/* Point de préemption : une tâche plus prioritaire peut passer dès que le
  * verrou I2C est rendu. */
 static void (*preempt_hook)(void);
-void bmu_i2c_unlock(void)
+SemaphoreHandle_t xSemaphoreCreateMutex(void)
+{
+    last_mutex = new fake_mutex_t{false};
+    return last_mutex;
+}
+BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t)
+{
+    fake_mutex_t *m = static_cast<fake_mutex_t *>(s);
+    if (m->held) { double_takes++; return pdFALSE; }
+    m->held = true;
+    return pdTRUE;
+}
+BaseType_t xSemaphoreGive(SemaphoreHandle_t s)
 {
     static bool inside;
-    if (preempt_hook == NULL || inside) return;
+    static_cast<fake_mutex_t *>(s)->held = false;
+    if (s != i2c_mutex || preempt_hook == NULL || inside) return pdTRUE;
     inside = true;
     preempt_hook();
     inside = false;
+    return pdTRUE;
 }
-void bmu_i2c_record_success(void) {}
-void bmu_i2c_record_failure(void) {}
-esp_err_t bmu_i2c_bus_recover(void) { return ESP_OK; }
-void bmu_i2c_health_record_success(bmu_device_health_t *) {}
-void bmu_i2c_health_record_failure(bmu_device_health_t *) {}
-bool bmu_i2c_health_is_critical(const bmu_device_health_t *) { return false; }
+
+/* ── Driver de bus ─────────────────────────────────────────────────── */
+static int bus_resets, unlocked_resets;
+esp_err_t i2c_master_get_bus_handle(i2c_port_num_t, i2c_master_bus_handle_t *bus)
+{
+    static int port;
+    *bus = &port;
+    return ESP_OK;
+}
+esp_err_t i2c_master_bus_reset(i2c_master_bus_handle_t)
+{
+    bus_resets++;
+    if (!i2c_mutex->held) unlocked_resets++;
+    return ESP_OK;
+}
+
+/* ── Stubs des autres composants ───────────────────────────────────── */
 bool bmu_balancer_is_off(uint8_t) { return false; }
-/* Signature vérifiée contre bmu_rint.h, inclus en tête. */
-void bmu_rint_on_disconnect(uint8_t, float, float) {}
+/* Sortie de R_int (MQTT, écran) : sans effet ici. */
+extern "C" void rint_output_route(uint8_t, bmu_rint_trigger_t, const bmu_rint_result_t *) {}
 
 /* Bus bit-bang : les mêmes puces simulées. */
 esp_err_t bmu_i2c_bb_read_reg16(bmu_i2c_bb_handle_t, uint8_t addr, uint8_t reg, uint16_t *value)
@@ -200,19 +282,13 @@ bool bmu_i2c_bb_probe(bmu_i2c_bb_handle_t, uint8_t addr)
 {
     return addr >= 0x40 && addr < 0x40 + NB_BAT;
 }
-esp_err_t bmu_i2c_probe(i2c_master_bus_handle_t, uint8_t addr, TickType_t)
-{
-    if (addr >= 0x20 && addr < 0x22) return tca_on_bus[addr - 0x20] ? ESP_OK : ESP_FAIL;
-    if (addr >= 0x40 && addr < 0x40 + NB_CHIP) return (chip_present[addr - 0x40] && !probe_fails[addr - 0x40]) ? ESP_OK : ESP_FAIL;
-    return ESP_FAIL;
-}
-
 esp_err_t bmu_i2c_bb_write(bmu_i2c_bb_handle_t, uint8_t, const uint8_t *, size_t) { return ESP_OK; }
 
-/* État du MOSFET lu dans le registre de sortie : voie n sur P0.(3-n). */
+/* MOSFET passant : commande en sortie et à 1 (pull-down 10 k en entrée) ;
+ * voie n sur P0.(3-n). */
 static bool mosfet_on(int idx)
 {
-    return (expanders[idx / 4].reg[TCA9535_REG_OUTPUT_PORT0] >> (3 - idx % 4)) & 1;
+    return (driven_high(&expanders[idx / 4]) >> (3 - idx % 4)) & 1;
 }
 
 static int64_t fake_us;
@@ -238,21 +314,29 @@ static void boot(void)
 void setUp(void)
 {
     memset(expanders, 0, sizeof(expanders));
+    memset(tca_on_bus, 0, sizeof(tca_on_bus));
     tca_on_bus[0] = true;
-    tca_on_bus[1] = false;
     fake_us = 0;
+    preempt_hook = NULL;
+    i2c_mutex->held = false;
+    double_takes = bus_resets = unlocked_resets = 0;
+    min_timeout_ms = 1000;
+    bmu_i2c_record_success(); /* compteur d'échecs consécutifs à zéro */
     for (int i = 0; i < NB_CHIP; i++) {
         probe_fails[i] = false;
-        preempt_hook = NULL;
         chip_present[i] = i < NB_BAT;
         chip_reset(&chip[i]);
         chip[i].current_a = 0.0;
         chip[i].bus_v = 27.0;
         chip[i].fault_reg = -1;
         chip[i].fault_count = -1;
+        chip[i].read_errors = chip[i].corrupt_reads = 0;
     }
 }
-void tearDown(void) {}
+void tearDown(void)
+{
+    TEST_ASSERT_EQUAL_MESSAGE(0, double_takes, "double prise d'un mutex non récursif");
+}
 
 static bmu_battery_state_t cycle(void)
 {
@@ -891,8 +975,428 @@ void test_empty_slot_reports_no_stale_measure(void)
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 3.0f, bmu_battery_manager_get_ah_discharge(&mgr2, 2));
 }
 
+/* ── Délais I2C ────────────────────────────────────────────────────── */
+
+/* Le driver attend des millisecondes : au moins 20 ms sur toute transaction. */
+void test_i2c_timeouts_are_milliseconds(void)
+{
+    connected2();
+    chip[0].current_a = LIMIT_A + 0.1;
+    run_cycles(1);
+    scans(1);
+    TEST_ASSERT_GREATER_OR_EQUAL(20, min_timeout_ms);
+}
+
+/* ── TCA9535 : écriture confirmée et atomique ──────────────────────── */
+
+void test_tca_normal_write_is_confirmed(void)
+{
+    boot();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 0, true));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 1, true));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_set_led(&tca[0], 0, false, true));
+    TEST_ASSERT_EQUAL_HEX8(0x0C, expander.reg[TCA9535_REG_OUTPUT_PORT0]);
+    TEST_ASSERT_EQUAL_HEX8(0x0C, tca[0].out_p0);
+    TEST_ASSERT_EQUAL_HEX8(0x02, tca[0].out_p1);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_all_off(&tca[0]));
+    TEST_ASSERT_EQUAL_HEX8(0x00, expander.reg[TCA9535_REG_OUTPUT_PORT0]);
+}
+
+/* Écriture acquittée mais non mémorisée : seule la relecture le voit. */
+void test_tca_lost_write_is_not_confirmed(void)
+{
+    boot();
+    expander.lost_writes = 1;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_RESPONSE, bmu_tca9535_switch_battery(&tca[0], 0, true));
+    TEST_ASSERT_EQUAL_HEX8(0x00, tca[0].out_p0);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 0, true));
+    TEST_ASSERT_TRUE(mosfet_on(0));
+    expander.lost_writes = 1;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_RESPONSE, bmu_tca9535_switch_battery(&tca[0], 0, false));
+    TEST_ASSERT_TRUE(mosfet_on(0));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 0, false));
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+void test_tca_lost_all_off_is_not_confirmed(void)
+{
+    boot();
+    bmu_tca9535_switch_battery(&tca[0], 0, true);
+    expander.lost_writes = 1;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_RESPONSE, bmu_tca9535_all_off(&tca[0]));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 0, false));
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+/* Une autre tâche commute la voie 1 dès que le verrou est rendu pendant la
+ * commande de la voie 0 : aucune des deux commandes ne doit être perdue. */
+static void other_task_switches_ch1(void)
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    bmu_tca9535_switch_battery(&tca[0], 1, true);
+    done = false;
+    preempt_hook = NULL;
+}
+void test_tca_preemption_loses_no_command(void)
+{
+    boot();
+    preempt_hook = other_task_switches_ch1;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 0, true));
+    preempt_hook = NULL;
+    TEST_ASSERT_TRUE_MESSAGE(mosfet_on(0), "commande voie 0 écrasée");
+    TEST_ASSERT_TRUE_MESSAGE(mosfet_on(1), "commande voie 1 écrasée");
+}
+
+/* OFF appliqué mais signalé en échec : la commande d'une autre voie ne doit pas
+ * refermer celle-ci à partir du cache. */
+void test_tca_unconfirmed_off_is_never_reclosed(void)
+{
+    boot();
+    bmu_tca9535_switch_battery(&tca[0], 0, true);
+    expander.late_errors = 1;
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 0, false));
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 1, true));
+    TEST_ASSERT_FALSE_MESSAGE(mosfet_on(0), "voie coupée refermée par une autre commande");
+    TEST_ASSERT_TRUE(mosfet_on(1));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 0, true));
+    TEST_ASSERT_TRUE(mosfet_on(0));
+}
+
+/* ── Récupération du bus sous verrou ───────────────────────────────── */
+
+void test_bus_recover_takes_the_lock(void)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_i2c_bus_recover());
+    TEST_ASSERT_EQUAL(1, bus_resets);
+    TEST_ASSERT_EQUAL(0, unlocked_resets);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_i2c_lock()); /* rendu */
+    bmu_i2c_unlock();
+}
+
+void test_bus_recover_waits_for_the_owner(void)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_i2c_lock());
+    const esp_err_t ret = bmu_i2c_bus_recover(); /* une autre tâche */
+    bmu_i2c_unlock();
+    double_takes = 0;                            /* attendu ici */
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, ret);
+    TEST_ASSERT_EQUAL(0, bus_resets);
+}
+
+/* Cinq lectures ratées, comptées verrou tenu : un seul reset, sans double prise. */
+void test_recovery_from_a_locked_reader(void)
+{
+    boot();
+    chip_present[0] = false;
+    float v, i;
+    for (int k = 0; k < 5; k++) bmu_ina237_read_voltage_current(&ina[0], &v, &i);
+    TEST_ASSERT_EQUAL(1, bus_resets);
+    TEST_ASSERT_EQUAL(0, unlocked_resets);
+}
+
+void test_recovery_from_an_unlocked_reader(void)
+{
+    boot();
+    chip_present[0] = false;
+    float v;
+    for (int k = 0; k < 5; k++) bmu_ina237_read_bus_voltage(&ina[0], &v);
+    TEST_ASSERT_EQUAL(1, bus_resets);
+    TEST_ASSERT_EQUAL(0, unlocked_resets);
+}
+
+/* ── Coupure à l'aveugle au démarrage ──────────────────────────────── */
+
+void test_blind_off_opens_every_answering_board(void)
+{
+    const int present[] = { 0, 1, 5 }; /* aucun scan préalable */
+    for (int b : present) {
+        tca_on_bus[b] = true;
+        expanders[b].reg[TCA9535_REG_OUTPUT_PORT0] = 0xFF;
+        expanders[b].reg[TCA9535_REG_OUTPUT_PORT1] = 0xA5;
+        expanders[b].reg[TCA9535_REG_CONFIG_PORT0] = BMU_TCA_CONFIG_PORT0;
+    }
+    TEST_ASSERT_EQUAL(3, bmu_tca9535_blind_all_off(NULL));
+    for (int b : present) {
+        TEST_ASSERT_EQUAL_HEX8(0x00, driven_high(&expanders[b]));
+        TEST_ASSERT_EQUAL_HEX8(0xA5, expanders[b].reg[TCA9535_REG_OUTPUT_PORT1]);
+    }
+}
+
+void test_blind_off_on_empty_bus_reports_none(void)
+{
+    tca_on_bus[0] = false;
+    TEST_ASSERT_EQUAL(0, bmu_tca9535_blind_all_off(NULL));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_i2c_lock()); /* rendu */
+    bmu_i2c_unlock();
+}
+
+/* ── Configuration vérifiée en marche ──────────────────────────────── */
+
+/* Composant réinitialisé en service. Les valeurs de reset du TCA9535 ne sont
+ * pas dans le dépôt : toutes broches en entrée (bit de config à 1), et sorties
+ * à 1, le cas le plus défavorable pour la réinitialisation. */
+static void tca_reset(int b)
+{
+    memset(expanders[b].reg, 0, sizeof(expanders[b].reg));
+    expanders[b].reg[TCA9535_REG_OUTPUT_PORT0] = 0xFF;
+    expanders[b].reg[TCA9535_REG_OUTPUT_PORT1] = 0xFF;
+    expanders[b].reg[TCA9535_REG_CONFIG_PORT0] = 0xFF;
+    expanders[b].reg[TCA9535_REG_CONFIG_PORT1] = 0xFF;
+}
+
+void test_healthy_scans_change_nothing(void)
+{
+    connected2();
+    scans(3);
+    run_cycles(2);
+    expect_on_mask(0xFF);
+    for (int i = 0; i < NB_CHIP; i++) {
+        TEST_ASSERT_FALSE(prot.channel_hold[i]);
+        TEST_ASSERT_EQUAL(1, prot.nb_switch[i]);
+    }
+}
+
+void test_ina_reset_in_service_is_cut_then_restored(void)
+{
+    connected2();
+    chip_reset(&chip[2]); /* ADCRANGE revenu à 0 : courant lu divisé par 4 */
+    scans(1);
+    expect_on_mask(0xFB);
+    TEST_ASSERT_EQUAL_HEX16(INA237_CONFIG_ADCRANGE_1, chip[2].config);
+    TEST_ASSERT_EQUAL_HEX16(INA237_ADC_CONFIG_BMU, chip[2].adc_config);
+    later();
+    run_cycles(2);
+    expect_on_mask(0xFB); /* pas encore revérifié */
+    scans(1);
+    run_cycles(2);
+    expect_on_mask(0xFF);
+    chip[2].current_a = LIMIT_A + 0.1; /* la mesure est de nouveau juste */
+    run_cycles(1);
+    expect_on_mask(0xFB);
+}
+
+void test_ina_refusing_reconfiguration_stays_open(void)
+{
+    connected2();
+    chip_reset(&chip[2]);
+    chip[2].fault_reg = INA237_REG_CONFIG;
+    chip[2].fault = FAULT_LOST;
+    for (int k = 0; k < 3; k++) {
+        scans(1);
+        later();
+        run_cycles(2);
+        expect_on_mask(0xFB);
+    }
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, bmu_protection_web_switch(&prot, 2, true));
+}
+
+void test_tca_reset_in_service_is_held_then_restored(void)
+{
+    connected2();
+    tca_reset(1);
+    scans(1);
+    for (int i = 0; i < NB_CHIP; i++) TEST_ASSERT_EQUAL(i >= NB_BAT, prot.channel_hold[i]);
+    TEST_ASSERT_EQUAL_HEX8(BMU_TCA_CONFIG_PORT0, expanders[1].reg[TCA9535_REG_CONFIG_PORT0]);
+    TEST_ASSERT_EQUAL(0, expanders[1].glitches);
+    later();
+    run_cycles(2);
+    expect_on_mask(0x0F);
+    scans(1);
+    run_cycles(2);
+    expect_on_mask(0xFF);
+}
+
+void test_tca_refusing_reinitialisation_stays_held(void)
+{
+    connected2();
+    tca_reset(1);
+    expanders[1].nack_writes = -1;
+    for (int k = 0; k < 3; k++) {
+        scans(1);
+        later();
+        run_cycles(2);
+        expect_on_mask(0x0F);
+        for (int i = NB_BAT; i < NB_CHIP; i++) TEST_ASSERT_TRUE(prot.channel_hold[i]);
+    }
+}
+
+/* ── Lecture ratée ou écart avéré ──────────────────────────────────── */
+
+static void expect_nothing_cut(void)
+{
+    for (int i = 0; i < NB_CHIP; i++) TEST_ASSERT_FALSE(prot.channel_hold[i]);
+    expect_on_mask(0xFF);
+    for (int i = 0; i < NB_CHIP; i++) TEST_ASSERT_EQUAL(1, prot.nb_switch[i]);
+}
+
+/* NACK (ESP_ERR_INVALID_STATE en IDF 5.4) et, par prudence, le code qui désigne
+ * aussi un écart. */
+static const int READ_ERRORS[] = { ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT, ESP_ERR_INVALID_RESPONSE };
+
+void test_single_ina_read_error_cuts_nothing(void)
+{
+    connected2();
+    for (int err : READ_ERRORS) {
+        chip[2].read_errors = 1;
+        chip[2].read_error = err;
+        scans(1);
+        expect_nothing_cut();
+    }
+}
+
+void test_single_tca_read_error_cuts_nothing(void)
+{
+    connected2();
+    for (int err : READ_ERRORS) {
+        expanders[1].read_errors = 1;
+        expanders[1].read_error = err;
+        scans(1);
+        expect_nothing_cut();
+    }
+}
+
+/* Une valeur fausse que la relecture immédiate ne confirme pas. */
+void test_single_corrupted_read_cuts_nothing(void)
+{
+    connected2();
+    chip[2].corrupt_reads = 1;
+    scans(1);
+    expect_nothing_cut();
+    expanders[1].corrupt_reads = 1;
+    scans(1);
+    expect_nothing_cut();
+}
+
+/* Voie tenue : une lecture ratée ne la libère pas. */
+void test_read_error_does_not_lift_a_hold(void)
+{
+    connected2();
+    chip_reset(&chip[2]);
+    scans(1); /* détecté et reconfiguré */
+    chip[2].read_errors = 1;
+    chip[2].read_error = ESP_ERR_INVALID_STATE;
+    scans(1);
+    TEST_ASSERT_TRUE(prot.channel_hold[2]);
+    scans(1);
+    TEST_ASSERT_FALSE(prot.channel_hold[2]);
+}
+
+/* ── Registre de sortie surveillé ──────────────────────────────────── */
+
+void test_rogue_output_is_detected_and_cleared(void)
+{
+    connected2();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 5, false));
+    expanders[1].reg[TCA9535_REG_OUTPUT_PORT0] |= 1 << 2; /* voie 5 refermée */
+    TEST_ASSERT_TRUE(mosfet_on(5));
+    scans(1);
+    TEST_ASSERT_FALSE(mosfet_on(5));
+    for (int i = NB_BAT; i < NB_CHIP; i++) TEST_ASSERT_TRUE(prot.channel_hold[i]);
+    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_FALSE(prot.channel_hold[i]);
+}
+
+void test_expected_outputs_cut_nothing(void)
+{
+    connected2();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 5, false));
+    scans(1);
+    for (int i = 0; i < NB_CHIP; i++) TEST_ASSERT_FALSE(prot.channel_hold[i]);
+    expect_on_mask(0xDF);
+}
+
+/* OFF appliqué mais signalé en échec : bit inconnu, pas un écart. */
+void test_unconfirmed_output_is_not_a_mismatch(void)
+{
+    boot();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_reconfigure(&tca[0]));
+    bmu_tca9535_switch_battery(&tca[0], 0, true);
+    expander.late_errors = 1;
+    bmu_tca9535_switch_battery(&tca[0], 0, false);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_verify_config(&tca[0]));
+}
+
+/* ── R_int : OFF non confirmé ──────────────────────────────────────── */
+
+static void rint_ready(void)
+{
+    connected2();
+    bmu_rint_set_ctx(&prot);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_rint_init());
+}
+
+/* Après la mesure, la commande d'une autre voie ne doit pas ouvrir la voie 0. */
+static void expect_still_closed_after_rint(void)
+{
+    bmu_rint_measure(0, BMU_RINT_TRIGGER_ON_DEMAND);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca2[0], 1, false));
+    TEST_ASSERT_TRUE_MESSAGE(mosfet_on(0), "voie ouverte mais toujours CONNECTED");
+    TEST_ASSERT_EQUAL(BMU_STATE_CONNECTED, bmu_protection_get_state(&prot, 0));
+}
+void test_rint_nacked_off_leaves_channel_closed(void)
+{
+    rint_ready();
+    expanders[0].nack_writes = 1;
+    expect_still_closed_after_rint();
+}
+void test_rint_unacknowledged_off_leaves_channel_closed(void)
+{
+    rint_ready();
+    expanders[0].late_errors = 1;
+    expect_still_closed_after_rint();
+}
+void test_rint_normal_measure_recloses(void)
+{
+    rint_ready();
+    expect_still_closed_after_rint();
+}
+void test_rint_never_recloses_a_held_channel(void)
+{
+    rint_ready();
+    expanders[0].late_errors = 1;
+    prot.channel_hold[0] = true;
+    bmu_rint_measure(0, BMU_RINT_TRIGGER_ON_DEMAND);
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+/* ── Climat : délais ───────────────────────────────────────────────── */
+void test_climate_timeouts_are_milliseconds(void)
+{
+    i2c_master_bus_handle_t bus = &prot;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_climate_init(bus));
+    float t = 0, h = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_climate_read(&t, &h));
+    TEST_ASSERT_GREATER_OR_EQUAL(20, min_timeout_ms);
+}
+
+/* ── Première coupure à l'aveugle répétée ──────────────────────────── */
+void test_blind_off_retries_until_a_board_answers(void)
+{
+    expander.reg[TCA9535_REG_OUTPUT_PORT0] = 0x0F;
+    expander.nack_writes = 2; /* esclaves pas encore prêts */
+    TEST_ASSERT_EQUAL(1, bmu_tca9535_blind_all_off_retry(NULL));
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_EQUAL(3, expander.writes);
+}
+void test_blind_off_answering_board_gets_one_pass(void)
+{
+    TEST_ASSERT_EQUAL(1, bmu_tca9535_blind_all_off_retry(NULL));
+    TEST_ASSERT_EQUAL(1, expander.writes);
+}
+void test_blind_off_retry_is_bounded(void)
+{
+    expander.nack_writes = -1;
+    TEST_ASSERT_EQUAL(0, bmu_tca9535_blind_all_off_retry(NULL));
+    TEST_ASSERT_EQUAL(3, expander.writes);
+}
+
 int main(void)
 {
+    i2c_master_bus_handle_t bus = NULL;
+    if (bmu_i2c_init(&bus) != ESP_OK) return 1;
+    i2c_mutex = last_mutex;
     UNITY_BEGIN();
     RUN_TEST(test_just_below_limit_stays_connected);
     RUN_TEST(test_just_above_limit_disconnects);
@@ -947,5 +1451,37 @@ int main(void)
     RUN_TEST(test_board_returning_incomplete_cuts_everything);
     RUN_TEST(test_bus_error_removes_nothing);
     RUN_TEST(test_empty_slot_reports_no_stale_measure);
+    RUN_TEST(test_i2c_timeouts_are_milliseconds);
+    RUN_TEST(test_tca_normal_write_is_confirmed);
+    RUN_TEST(test_tca_lost_write_is_not_confirmed);
+    RUN_TEST(test_tca_lost_all_off_is_not_confirmed);
+    RUN_TEST(test_tca_preemption_loses_no_command);
+    RUN_TEST(test_tca_unconfirmed_off_is_never_reclosed);
+    RUN_TEST(test_bus_recover_takes_the_lock);
+    RUN_TEST(test_bus_recover_waits_for_the_owner);
+    RUN_TEST(test_recovery_from_a_locked_reader);
+    RUN_TEST(test_recovery_from_an_unlocked_reader);
+    RUN_TEST(test_blind_off_opens_every_answering_board);
+    RUN_TEST(test_blind_off_on_empty_bus_reports_none);
+    RUN_TEST(test_healthy_scans_change_nothing);
+    RUN_TEST(test_ina_reset_in_service_is_cut_then_restored);
+    RUN_TEST(test_ina_refusing_reconfiguration_stays_open);
+    RUN_TEST(test_tca_reset_in_service_is_held_then_restored);
+    RUN_TEST(test_tca_refusing_reinitialisation_stays_held);
+    RUN_TEST(test_single_ina_read_error_cuts_nothing);
+    RUN_TEST(test_single_tca_read_error_cuts_nothing);
+    RUN_TEST(test_single_corrupted_read_cuts_nothing);
+    RUN_TEST(test_read_error_does_not_lift_a_hold);
+    RUN_TEST(test_rogue_output_is_detected_and_cleared);
+    RUN_TEST(test_expected_outputs_cut_nothing);
+    RUN_TEST(test_unconfirmed_output_is_not_a_mismatch);
+    RUN_TEST(test_rint_nacked_off_leaves_channel_closed);
+    RUN_TEST(test_rint_unacknowledged_off_leaves_channel_closed);
+    RUN_TEST(test_rint_normal_measure_recloses);
+    RUN_TEST(test_rint_never_recloses_a_held_channel);
+    RUN_TEST(test_climate_timeouts_are_milliseconds);
+    RUN_TEST(test_blind_off_retries_until_a_board_answers);
+    RUN_TEST(test_blind_off_answering_board_gets_one_pass);
+    RUN_TEST(test_blind_off_retry_is_bounded);
     return UNITY_END();
 }

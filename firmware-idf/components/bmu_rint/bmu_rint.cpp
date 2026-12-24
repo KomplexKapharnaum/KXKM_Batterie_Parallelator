@@ -269,6 +269,9 @@ esp_err_t bmu_rint_measure(uint8_t battery_idx, bmu_rint_trigger_t trigger)
     ts = now_ms();
 
     /* ── Étape 2 : switch OFF ─────────────────────────────────────────── */
+    /* Avant l'ordre : un OFF non confirmé doit aussi être suivi du ON de
+     * cleanup, sinon la voie finit ouverte mais affichée connectée. */
+    switched_off = true;
     ret = bmu_tca9535_switch_battery(&s_prot->tca_devices[tca_idx], channel, false);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Bat %d : erreur switch OFF (%s)",
@@ -276,7 +279,6 @@ esp_err_t bmu_rint_measure(uint8_t battery_idx, bmu_rint_trigger_t trigger)
         result_err = ret;
         goto cleanup;
     }
-    switched_off = true;
 
     /* ── Attente PULSE_FAST_MS → lecture V2 (ohmique) ────────────────── */
     vTaskDelay(pdMS_TO_TICKS(CONFIG_BMU_RINT_PULSE_FAST_MS));
