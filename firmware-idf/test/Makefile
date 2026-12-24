@@ -49,6 +49,7 @@ OC_INC = -Itest_overcurrent/stubs -I$(OC_GEN) \
          $(foreach c,types config ina237 protection tca9535 balancer rint i2c i2c_bitbang,-I../components/bmu_$(c)/include)
 OC_SRC = test_overcurrent/main/test_overcurrent.cpp \
          ../components/bmu_ina237/bmu_ina237.cpp \
+         ../components/bmu_tca9535/bmu_tca9535.cpp \
          ../components/bmu_protection/bmu_protection.cpp
 
 $(OC_GEN)/bmu_kconfig.h: ../components/bmu_config/Kconfig

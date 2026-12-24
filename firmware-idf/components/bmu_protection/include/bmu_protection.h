@@ -40,6 +40,8 @@ typedef struct {
     uint8_t               imbalance_count[BMU_MAX_BATTERIES]; /**< Consecutive imbalance cycles */
     bmu_device_health_t   ina_health[BMU_MAX_BATTERIES];     /**< Per-INA I2C health score */
 
+    uint32_t              off_fail_count[BMU_MAX_BATTERIES]; /**< Ordres OFF non confirmés */
+
     // RTOS task + queue infrastructure
     bmu_protection_queues_t queues;
     uint16_t                cycle_count;
@@ -70,6 +72,9 @@ esp_err_t bmu_protection_all_off(bmu_protection_ctx_t *ctx);
 esp_err_t bmu_protection_reset_switch_count(bmu_protection_ctx_t *ctx, int battery_idx);
 
 bmu_battery_state_t bmu_protection_get_state(bmu_protection_ctx_t *ctx, int battery_idx);
+
+/** Nombre d'ordres OFF refusés par le TCA9535 sur cette voie depuis le démarrage. */
+uint32_t bmu_protection_get_off_fail_count(const bmu_protection_ctx_t *ctx, int battery_idx);
 
 float bmu_protection_get_voltage(bmu_protection_ctx_t *ctx, int battery_idx);
 float bmu_protection_get_current(bmu_protection_ctx_t *ctx, int battery_idx);

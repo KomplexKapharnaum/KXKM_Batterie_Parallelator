@@ -247,7 +247,9 @@ esp_err_t bmu_tca9535_switch_battery(bmu_tca9535_handle_t *handle,
 
     uint8_t bit = switch_bit(channel);
     const bool current_state = (handle->out_p0 & (1 << bit)) != 0;
-    if (current_state == on) {
+    /* Après un échec d'écriture, l'état réel de la sortie est inconnu : le
+     * cache ne suffit plus pour sauter l'écriture. */
+    if (current_state == on && !(handle->p0_unconfirmed & (1 << bit))) {
         return ESP_OK;
     }
 
@@ -263,9 +265,11 @@ esp_err_t bmu_tca9535_switch_battery(bmu_tca9535_handle_t *handle,
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Erreur switch batterie ch%u @ 0x%02X : %s",
                  channel, handle->addr, esp_err_to_name(ret));
+        handle->p0_unconfirmed |= (uint8_t)(1 << bit);
         return ret;
     }
     handle->out_p0 = desired_p0;
+    handle->p0_unconfirmed = 0; /* le port entier vient d'être écrit */
     return ESP_OK;
 }
 
@@ -343,17 +347,20 @@ esp_err_t bmu_tca9535_all_off(bmu_tca9535_handle_t *handle)
         return ESP_ERR_INVALID_ARG;
     }
 
-    handle->out_p0 = 0x00;
-    handle->out_p1 = 0x00;
-
-    /* Ecriture bulk des deux ports en une transaction */
+    /* Ecriture bulk des deux ports en une transaction ; le cache n'est validé
+     * qu'après succès, sinon l'ordre OFF ne serait jamais réessayé. */
     esp_err_t ret = tca9535_write_reg16(handle->dev,
                                         TCA9535_REG_OUTPUT_PORT0,
-                                        handle->out_p0, handle->out_p1);
+                                        0x00, 0x00);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Erreur all_off @ 0x%02X : %s",
                  handle->addr, esp_err_to_name(ret));
+        handle->p0_unconfirmed = 0x0F;
+        return ret;
     }
+    handle->out_p0 = 0x00;
+    handle->out_p1 = 0x00;
+    handle->p0_unconfirmed = 0;
     return ret;
 }
 

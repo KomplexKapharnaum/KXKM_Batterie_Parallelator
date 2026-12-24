@@ -45,6 +45,7 @@ typedef struct {
     uint8_t                 addr;   /* adresse I2C (0x20-0x27)                */
     uint8_t                 out_p0; /* cache local du registre Output Port 0  */
     uint8_t                 out_p1; /* cache local du registre Output Port 1  */
+    uint8_t                 p0_unconfirmed; /* bits dont la dernière écriture a échoué */
 } bmu_tca9535_handle_t;
 
 /* --------------------------------------------------------------------------

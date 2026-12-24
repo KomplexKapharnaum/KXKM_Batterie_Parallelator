@@ -1,7 +1,7 @@
 /**
- * Test hôte de la chaîne surintensité : compile les VRAIS bmu_ina237.cpp et
- * bmu_protection.cpp. Seuls le matériel (puces INA237 simulées au niveau
- * registre, TCA9535) et FreeRTOS/ESP-IDF sont remplacés.
+ * Test hôte de la chaîne de protection : compile les VRAIS bmu_ina237.cpp,
+ * bmu_tca9535.cpp et bmu_protection.cpp. Seuls le matériel (puces INA237 et
+ * TCA9535 simulées au niveau registre) et FreeRTOS/ESP-IDF sont remplacés.
  *
  * Modèle INA237 (TI SBOSA20A) : plages ±163,84 / ±40,96 mV (Table 8-1),
  * LSB shunt 5 / 1,25 µV, SHUNT_CAL = 819,2e6 × CURRENT_LSB × R (×4 si
@@ -40,9 +40,18 @@ typedef struct {
     double   bus_v;
     int      fault_reg;   /* registre dont l'écriture est fautive, -1 = aucun */
     int      fault;       /* FAULT_* */
+    int      fault_count; /* nombre d'écritures fautives, -1 = toujours */
 } fake_ina_t;
 enum { FAULT_NACK, FAULT_LOST, FAULT_CORRUPT };
 static fake_ina_t chip[NB_BAT];
+
+typedef struct {
+    uint8_t reg[8];       /* registres SCPS209, adresses 0x00-0x07 */
+    int     nack_writes;  /* écritures à refuser, -1 = toutes */
+    int     late_errors;  /* écritures appliquées mais signalées en échec */
+    int     writes;       /* écritures acquittées ou non sur OUTPUT_PORT0 */
+} fake_tca_t;
+static fake_tca_t expander;
 
 static void chip_reset(fake_ina_t *c)
 {
@@ -82,7 +91,8 @@ static esp_err_t chip_write(fake_ina_t *c, uint8_t reg, uint16_t v)
         chip_reset(c);
         return ESP_OK;
     }
-    if (reg == c->fault_reg) {
+    if (reg == c->fault_reg && c->fault_count != 0) {
+        if (c->fault_count > 0) c->fault_count--;
         if (c->fault == FAULT_NACK) return ESP_FAIL;
         if (c->fault == FAULT_LOST) return ESP_OK;
         v ^= 0x0001;
@@ -106,8 +116,20 @@ esp_err_t bmu_i2c_add_device(i2c_master_bus_handle_t, uint8_t addr, i2c_master_d
     return ESP_OK;
 }
 esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t) { return ESP_OK; }
-esp_err_t i2c_master_transmit(i2c_master_dev_handle_t d, const uint8_t *tx, size_t, int)
+static esp_err_t tca_write(const uint8_t *tx, size_t len)
 {
+    if (tx[0] == TCA9535_REG_OUTPUT_PORT0) expander.writes++;
+    if (expander.nack_writes != 0) {
+        if (expander.nack_writes > 0) expander.nack_writes--;
+        return ESP_FAIL;
+    }
+    for (size_t k = 1; k < len; k++) expander.reg[(tx[0] + k - 1) & 7] = tx[k];
+    if (expander.late_errors > 0) { expander.late_errors--; return ESP_FAIL; }
+    return ESP_OK;
+}
+esp_err_t i2c_master_transmit(i2c_master_dev_handle_t d, const uint8_t *tx, size_t len, int)
+{
+    if (d == &expander) return tca_write(tx, len);
     return chip_write(to_chip(d), tx[0], (uint16_t)((tx[1] << 8) | tx[2]));
 }
 esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t d, const uint8_t *tx, size_t,
@@ -147,10 +169,10 @@ bool bmu_i2c_bb_probe(bmu_i2c_bb_handle_t, uint8_t addr)
     return addr >= 0x40 && addr < 0x40 + NB_BAT;
 }
 
-static bool mosfet_on[NB_BAT];
-esp_err_t bmu_tca9535_switch_battery(bmu_tca9535_handle_t *, uint8_t ch, bool on) { mosfet_on[ch] = on; return ESP_OK; }
-esp_err_t bmu_tca9535_set_led(bmu_tca9535_handle_t *, uint8_t, bool, bool) { return ESP_OK; }
-esp_err_t bmu_tca9535_all_off(bmu_tca9535_handle_t *) { memset(mosfet_on, 0, sizeof(mosfet_on)); return ESP_OK; }
+esp_err_t bmu_i2c_bb_write(bmu_i2c_bb_handle_t, uint8_t, const uint8_t *, size_t) { return ESP_OK; }
+
+/* État du MOSFET lu dans le registre de sortie : voie n sur P0.(3-n). */
+static bool mosfet_on(int ch) { return (expander.reg[TCA9535_REG_OUTPUT_PORT0] >> (3 - ch)) & 1; }
 
 int64_t esp_timer_get_time(void) { return 0; }
 
@@ -165,17 +187,21 @@ static void boot(void)
     TEST_ASSERT_EQUAL(ESP_OK, bmu_ina237_scan_init(NULL, INA237_SHUNT_RESISTANCE_UOHM,
                                                    TEST_MAX_CURRENT_A, ina, &nb));
     TEST_ASSERT_EQUAL(NB_BAT, nb);
+    memset(tca, 0, sizeof(tca));
+    tca[0].dev = &expander;
+    tca[0].addr = 0x20;
     TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_init(&prot, ina, nb, tca, 1));
 }
 
 void setUp(void)
 {
-    memset(mosfet_on, 0, sizeof(mosfet_on));
+    memset(&expander, 0, sizeof(expander));
     for (int i = 0; i < NB_BAT; i++) {
         chip_reset(&chip[i]);
         chip[i].current_a = 0.0;
         chip[i].bus_v = 27.0;
         chip[i].fault_reg = -1;
+        chip[i].fault_count = -1;
     }
 }
 void tearDown(void) {}
@@ -191,7 +217,7 @@ static bmu_battery_state_t connect_then(double amps)
 {
     boot();
     cycle();
-    TEST_ASSERT_TRUE_MESSAGE(mosfet_on[0], "la batterie doit se connecter à vide");
+    TEST_ASSERT_TRUE_MESSAGE(mosfet_on(0), "la batterie doit se connecter à vide");
     TEST_ASSERT_EQUAL(BMU_STATE_CONNECTED, cycle());
     chip[0].current_a = amps;
     return cycle();
@@ -203,7 +229,7 @@ static const double ERROR_A = (BMU_OVERCURRENT_FACTOR / 1000.0) * (BMU_MAX_CURRE
 static void expect(double amps, bmu_battery_state_t state, bool on)
 {
     TEST_ASSERT_EQUAL(state, connect_then(amps));
-    TEST_ASSERT_EQUAL(on, mosfet_on[0]);
+    TEST_ASSERT_EQUAL(on, mosfet_on(0));
 }
 
 void test_just_below_limit_stays_connected(void)
@@ -320,6 +346,113 @@ void test_bb_adc_config_write_nack_refused(void)
     expect_bb_refused(INA237_REG_ADC_CONFIG, FAULT_NACK, ESP_FAIL);
 }
 
+/* ── Coupure réaffirmée ────────────────────────────────────────────── */
+
+/* Une écriture OFF refusée est rejouée au cycle suivant, puis plus aucune
+ * transaction une fois la coupure confirmée. */
+static void expect_off_retried(double amps, bmu_battery_state_t state)
+{
+    boot();
+    cycle();
+    cycle();
+    expander.nack_writes = 2;
+    chip[0].current_a = amps;
+    TEST_ASSERT_EQUAL(state, cycle());
+    TEST_ASSERT_TRUE_MESSAGE(mosfet_on(0), "le NACK doit avoir laissé la voie fermée");
+    for (int k = 0; k < 3; k++) {
+        chip[0].current_a = 0.0;
+        cycle();
+        if (!mosfet_on(0)) break;
+    }
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_TRUE(bmu_protection_get_off_fail_count(&prot, 0) >= 1);
+}
+void test_off_retried_after_disconnect(void) { expect_off_retried(LIMIT_A + 0.1, BMU_STATE_DISCONNECTED); }
+void test_off_retried_after_error(void)      { expect_off_retried(ERROR_A + 0.1, BMU_STATE_ERROR); }
+
+void test_confirmed_off_costs_no_traffic(void)
+{
+    connect_then(LIMIT_A + 0.1);
+    chip[0].current_a = 0.0;
+    const int before = expander.writes;
+    for (int k = 0; k < 5; k++) cycle();
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_EQUAL(before, expander.writes);
+}
+
+void test_off_retried_while_locked(void)
+{
+    boot();
+    cycle();
+    cycle();
+    prot.nb_switch[0] = BMU_NB_SWITCH_MAX + 1;
+    expander.nack_writes = 2;
+    TEST_ASSERT_EQUAL(BMU_STATE_LOCKED, cycle());
+    TEST_ASSERT_TRUE(mosfet_on(0));
+    cycle();
+    cycle();
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+void test_web_off_nack_is_retried(void)
+{
+    boot();
+    cycle();
+    cycle();
+    expander.nack_writes = 1;
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 0, false));
+    TEST_ASSERT_TRUE(mosfet_on(0));
+    prot.reconnect_time_ms[0] = 0;
+    TEST_ASSERT_EQUAL(BMU_STATE_DISCONNECTED, bmu_protection_get_state(&prot, 0));
+    cycle();
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+void test_all_off_nack_is_retried(void)
+{
+    boot();
+    cycle();
+    expander.nack_writes = 1;
+    bmu_tca9535_all_off(&tca[0]);
+    TEST_ASSERT_TRUE(mosfet_on(0));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 0, false));
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+/* Un ON signalé en échec a pu être appliqué : le OFF suivant doit écrire. */
+void test_off_after_failed_on_is_written(void)
+{
+    boot();
+    expander.late_errors = 1;
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 0, true));
+    TEST_ASSERT_TRUE(mosfet_on(0));
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_tca9535_switch_battery(&tca[0], 0, false));
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+/* ── Parasite à l'initialisation ───────────────────────────────────── */
+static void expect_accepted_after_glitch(int reg, int fault)
+{
+    chip[0].fault_reg = reg;
+    chip[0].fault = fault;
+    chip[0].fault_count = 1;
+    bmu_ina237_t dev;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_ina237_init(NULL, 0x40, INA237_SHUNT_RESISTANCE_UOHM,
+                                              TEST_MAX_CURRENT_A, &dev));
+    TEST_ASSERT_TRUE(dev.ready);
+}
+void test_single_nack_at_init_accepted(void)   { expect_accepted_after_glitch(INA237_REG_CONFIG, FAULT_NACK); }
+void test_single_lost_write_at_init_accepted(void) { expect_accepted_after_glitch(INA237_REG_ADC_CONFIG, FAULT_LOST); }
+void test_bb_single_lost_write_accepted(void)
+{
+    chip[0].fault_reg = INA237_REG_CONFIG;
+    chip[0].fault = FAULT_LOST;
+    chip[0].fault_count = 1;
+    bmu_ina237_bb_t dev;
+    TEST_ASSERT_EQUAL(ESP_OK, bb_init(&dev));
+    TEST_ASSERT_TRUE(dev.ready);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -344,5 +477,15 @@ int main(void)
     RUN_TEST(test_bb_config_write_lost_refused);
     RUN_TEST(test_bb_shunt_cal_corrupted_refused);
     RUN_TEST(test_bb_adc_config_write_nack_refused);
+    RUN_TEST(test_off_retried_after_disconnect);
+    RUN_TEST(test_off_retried_after_error);
+    RUN_TEST(test_confirmed_off_costs_no_traffic);
+    RUN_TEST(test_off_retried_while_locked);
+    RUN_TEST(test_web_off_nack_is_retried);
+    RUN_TEST(test_all_off_nack_is_retried);
+    RUN_TEST(test_off_after_failed_on_is_written);
+    RUN_TEST(test_single_nack_at_init_accepted);
+    RUN_TEST(test_single_lost_write_at_init_accepted);
+    RUN_TEST(test_bb_single_lost_write_accepted);
     return UNITY_END();
 }

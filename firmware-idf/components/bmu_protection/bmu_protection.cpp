@@ -44,6 +44,27 @@ esp_err_t bmu_protection_init(bmu_protection_ctx_t *ctx,
     return ESP_OK;
 }
 
+/* ── Helper: commande OFF sans temporisation, à répéter sans crainte ──
+ * Le pilote TCA9535 ne réécrit pas une sortie déjà confirmée à OFF : tant que
+ * l'écriture a réussi, l'appel ne coûte aucune transaction I2C. */
+static esp_err_t force_off(bmu_protection_ctx_t *ctx, int idx)
+{
+    if (idx < 0 || idx / 4 >= ctx->nb_tca) return ESP_ERR_INVALID_ARG;
+
+    esp_err_t ret = bmu_tca9535_switch_battery(&ctx->tca_devices[idx / 4], idx % 4, false);
+    if (ret != ESP_OK) {
+        ctx->off_fail_count[idx]++;
+        ESP_LOGE(TAG, "BAT[%d] OFF non confirmé (%s), échec n°%lu — nouvel essai au prochain cycle",
+                 idx + 1, esp_err_to_name(ret), (unsigned long)ctx->off_fail_count[idx]);
+    }
+    return ret;
+}
+
+static bool is_off_state(bmu_battery_state_t st)
+{
+    return st == BMU_STATE_DISCONNECTED || st == BMU_STATE_ERROR || st == BMU_STATE_LOCKED;
+}
+
 /* ── Helper: switch battery ON/OFF via TCA ─────────────────────────── */
 static esp_err_t switch_battery(bmu_protection_ctx_t *ctx, int idx, bool on)
 {
@@ -52,7 +73,8 @@ static esp_err_t switch_battery(bmu_protection_ctx_t *ctx, int idx, bool on)
     int channel = idx % 4;
     if (tca_idx >= ctx->nb_tca) return ESP_ERR_INVALID_ARG;
 
-    esp_err_t ret = bmu_tca9535_switch_battery(&ctx->tca_devices[tca_idx], channel, on);
+    esp_err_t ret = on ? bmu_tca9535_switch_battery(&ctx->tca_devices[tca_idx], channel, true)
+                       : force_off(ctx, idx);
     if (ret != ESP_OK) return ret;
 
     /* LED: green=ON/connected, red=OFF/fault */
@@ -124,10 +146,14 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
 {
     if (idx < 0 || idx >= ctx->nb_ina) return ESP_ERR_INVALID_ARG;
 
-    /* Skip si deja LOCKED — ne pas re-log ni re-switch inutilement */
+    /* Voie déconnectée, en erreur ou verrouillée : l'ordre OFF est réaffirmé
+     * à chaque cycle, avant toute sortie anticipée. Une seule erreur I2C ne
+     * doit pas laisser la voie passante. */
     if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
         bmu_battery_state_t cur = ctx->battery_state[idx];
         xSemaphoreGive(ctx->state_mutex);
+        if (is_off_state(cur)) force_off(ctx, idx);
+        /* LOCKED : rien d'autre à faire, pas de re-log */
         if (cur == BMU_STATE_LOCKED) return ESP_OK;
     }
 
@@ -135,7 +161,7 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
      * switch↔batterie n'est pas fiable → ne connecter aucune batterie et
      * forcer OFF. La tâche ne doit jamais rallumer sur topologie invalide. */
     if (ctx->nb_tca * 4 != ctx->nb_ina) {
-        switch_battery(ctx, idx, false);
+        force_off(ctx, idx);
         if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
             ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
             xSemaphoreGive(ctx->state_mutex);
@@ -156,7 +182,9 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
              * puis on met l'état à jour sous mutex. */
             bool do_off = false;
             if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-                if (ctx->battery_state[idx] == BMU_STATE_CONNECTED) {
+                /* RECONNECTING : le MOSFET est déjà fermé */
+                if (ctx->battery_state[idx] == BMU_STATE_CONNECTED ||
+                    ctx->battery_state[idx] == BMU_STATE_RECONNECTING) {
                     do_off = true;
                 }
                 ctx->battery_voltages[idx] = 0;
@@ -346,19 +374,13 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
     case BMU_STATE_ERROR:
         ESP_LOGE(TAG, "BAT[%d] ERROR V=%.0fmV I=%.3fA — immediate OFF",
                  idx + 1, v_mv, i_a);
-        switch_battery(ctx, idx, false);
-        /* Double-off for safety */
-        {
-            int tca_idx = idx / 4;
-            int ch = idx % 4;
-            if (tca_idx < ctx->nb_tca) {
-                bmu_tca9535_switch_battery(&ctx->tca_devices[tca_idx], ch, false);
-                /* Clignotement LED rouge (~1 Hz, toggle à chaque passage 500ms) */
-                static bool s_blink_phase[BMU_MAX_BATTERIES] = {};
-                s_blink_phase[idx] = !s_blink_phase[idx];
-                bmu_tca9535_set_led(&ctx->tca_devices[tca_idx], ch,
-                                    s_blink_phase[idx], false);
-            }
+        force_off(ctx, idx);
+        if (idx / 4 < ctx->nb_tca) {
+            /* Clignotement LED rouge (~1 Hz, toggle à chaque passage 500ms) */
+            static bool s_blink_phase[BMU_MAX_BATTERIES] = {};
+            s_blink_phase[idx] = !s_blink_phase[idx];
+            bmu_tca9535_set_led(&ctx->tca_devices[idx / 4], idx % 4,
+                                s_blink_phase[idx], false);
         }
         break;
 
@@ -405,6 +427,11 @@ bmu_battery_state_t bmu_protection_get_state(bmu_protection_ctx_t *ctx, int idx)
         }
     }
     return s;
+}
+
+uint32_t bmu_protection_get_off_fail_count(const bmu_protection_ctx_t *ctx, int idx)
+{
+    return (ctx != NULL && idx >= 0 && idx < BMU_MAX_BATTERIES) ? ctx->off_fail_count[idx] : 0;
 }
 
 float bmu_protection_get_voltage(bmu_protection_ctx_t *ctx, int idx)
@@ -491,7 +518,16 @@ esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int idx, bool on)
     int channel = idx % 4;
     if (tca_idx >= ctx->nb_tca) return ESP_ERR_INVALID_ARG;
 
-    esp_err_t ret = bmu_tca9535_switch_battery(&ctx->tca_devices[tca_idx], channel, on);
+    esp_err_t ret = on ? bmu_tca9535_switch_battery(&ctx->tca_devices[tca_idx], channel, true)
+                       : force_off(ctx, idx);
+    if (ret != ESP_OK && !on) {
+        /* Demande OFF non confirmée : l'état bascule quand même pour que la
+         * tâche de protection réaffirme l'ordre. */
+        if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
+            xSemaphoreGive(ctx->state_mutex);
+        }
+    }
     if (ret == ESP_OK) {
         bmu_tca9535_set_led(&ctx->tca_devices[tca_idx], channel, !on, on);
 
@@ -646,8 +682,10 @@ void bmu_protection_process_commands(bmu_protection_ctx_t *ctx) {
             bool do_switch = false;
             if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
                 bmu_battery_state_t st = ctx->battery_state[idx];
-                bool eligible = (st == BMU_STATE_CONNECTED) ||
-                                (on && st == BMU_STATE_DISCONNECTED);
+                /* Une voie reste CONNECTED pendant sa phase OFF d'équilibrage.
+                 * Ne jamais refermer une voie que la protection, le web ou le
+                 * hotplug ont coupée. */
+                bool eligible = (st == BMU_STATE_CONNECTED);
                 bool block_on = on &&
                     (ctx->nb_switch[idx] > BMU_NB_SWITCH_MAX ||
                      ctx->battery_voltages[idx] < BMU_MIN_VOLTAGE_MV ||

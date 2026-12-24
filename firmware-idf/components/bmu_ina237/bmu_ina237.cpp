@@ -20,6 +20,11 @@ static const char *TAG = "INA237";
 /* Timeout I2C en ticks FreeRTOS (50 ms, adapte au bus 50 kHz) */
 #define I2C_TIMEOUT_MS  50
 #define INA237_IO_RETRY_COUNT 1
+/* Un parasite isolé ne doit pas faire refuser un capteur : la séquence
+ * complète (reset, écritures, relecture) est rejouée. Les lectures en marche
+ * restent à un seul essai pour ne pas allonger le cycle de protection ni la
+ * prise du mutex I2C. */
+#define INA237_INIT_ATTEMPTS 3
 #define INA237_IO_RETRY_DELAY_MS 2
 #define INA237_RESET_DELAY_MS 5
 
@@ -156,9 +161,33 @@ static esp_err_t ina237_verify_setup(ReadReg16 read_reg16, uint8_t addr, uint16_
 
 /* ── Initialisation ───────────────────────────────────────────────────────── */
 
+/* Pas de reprise sur argument invalide ni sur timeout (bus bloqué : chaque
+ * essai coûte plusieurs secondes et le reset tente déjà une récupération). */
+static bool ina237_init_retryable(esp_err_t ret)
+{
+    return ret != ESP_OK && ret != ESP_ERR_INVALID_ARG && ret != ESP_ERR_TIMEOUT;
+}
+
+static esp_err_t ina237_init_once(i2c_master_bus_handle_t bus, uint8_t addr,
+                                  uint32_t r_shunt_uohm, float max_current_a,
+                                  bmu_ina237_t *ctx);
+
 esp_err_t bmu_ina237_init(i2c_master_bus_handle_t bus, uint8_t addr,
                           uint32_t r_shunt_uohm, float max_current_a,
                           bmu_ina237_t *ctx)
+{
+    esp_err_t ret = ina237_init_once(bus, addr, r_shunt_uohm, max_current_a, ctx);
+    for (int attempt = 2; attempt <= INA237_INIT_ATTEMPTS && ina237_init_retryable(ret); attempt++) {
+        ESP_LOGW(TAG, "[0x%02X] Init essai %d/%d", addr, attempt, INA237_INIT_ATTEMPTS);
+        vTaskDelay(pdMS_TO_TICKS(INA237_IO_RETRY_DELAY_MS));
+        ret = ina237_init_once(bus, addr, r_shunt_uohm, max_current_a, ctx);
+    }
+    return ret;
+}
+
+static esp_err_t ina237_init_once(i2c_master_bus_handle_t bus, uint8_t addr,
+                                  uint32_t r_shunt_uohm, float max_current_a,
+                                  bmu_ina237_t *ctx)
 {
     if (ctx == NULL) return ESP_ERR_INVALID_ARG;
     memset(ctx, 0, sizeof(*ctx));
@@ -556,9 +585,24 @@ esp_err_t bmu_ina237_scan_init(i2c_master_bus_handle_t bus,
 
 #if CONFIG_BMU_I2C_BB_ENABLED
 
+static esp_err_t ina237_bb_init_once(bmu_i2c_bb_handle_t bb, uint8_t addr,
+                                     uint32_t r_shunt_uohm, float max_current_a,
+                                     bmu_ina237_bb_t *ctx);
+
 esp_err_t bmu_ina237_bb_init(bmu_i2c_bb_handle_t bb, uint8_t addr,
                               uint32_t r_shunt_uohm, float max_current_a,
                               bmu_ina237_bb_t *ctx)
+{
+    esp_err_t ret = ina237_bb_init_once(bb, addr, r_shunt_uohm, max_current_a, ctx);
+    for (int attempt = 2; attempt <= INA237_INIT_ATTEMPTS && ina237_init_retryable(ret); attempt++) {
+        ret = ina237_bb_init_once(bb, addr, r_shunt_uohm, max_current_a, ctx);
+    }
+    return ret;
+}
+
+static esp_err_t ina237_bb_init_once(bmu_i2c_bb_handle_t bb, uint8_t addr,
+                                     uint32_t r_shunt_uohm, float max_current_a,
+                                     bmu_ina237_bb_t *ctx)
 {
     ctx->bb = bb;
     ctx->addr = addr;
