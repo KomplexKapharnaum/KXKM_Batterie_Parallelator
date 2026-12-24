@@ -19,6 +19,8 @@
 #include "bmu_balancer.h"
 #include "bmu_i2c.h"
 #include "bmu_rint.h"
+#include "bmu_battery_manager.h"
+#include "bmu_i2c_hotplug.h"
 #include <cmath>
 #include <cstring>
 
@@ -30,7 +32,8 @@
 #endif
 #endif
 
-#define NB_BAT  4
+#define NB_BAT  4      /* une carte, montage par défaut */
+#define NB_CHIP 8      /* deux cartes pour l'association par adresse */
 #define R_SHUNT 0.002   /* HOVB4026 / HOSS3920 2MR, schémas hardware/ */
 
 /* ── Puces INA237 simulées ─────────────────────────────────────────── */
@@ -43,7 +46,8 @@ typedef struct {
     int      fault_count; /* nombre d'écritures fautives, -1 = toujours */
 } fake_ina_t;
 enum { FAULT_NACK, FAULT_LOST, FAULT_CORRUPT };
-static fake_ina_t chip[NB_BAT];
+static fake_ina_t chip[NB_CHIP];
+static bool chip_present[NB_CHIP];
 
 typedef struct {
     uint8_t reg[8];       /* registres SCPS209, adresses 0x00-0x07 */
@@ -51,7 +55,10 @@ typedef struct {
     int     late_errors;  /* écritures appliquées mais signalées en échec */
     int     writes;       /* écritures acquittées ou non sur OUTPUT_PORT0 */
 } fake_tca_t;
-static fake_tca_t expander;
+static fake_tca_t expanders[2];
+static bool tca_on_bus[2];
+static bool probe_fails[NB_CHIP]; /* sondage raté, registres encore lisibles */
+#define expander expanders[0]
 
 static void chip_reset(fake_ina_t *c)
 {
@@ -111,30 +118,45 @@ static fake_ina_t *to_chip(i2c_master_dev_handle_t d) { return static_cast<fake_
 
 esp_err_t bmu_i2c_add_device(i2c_master_bus_handle_t, uint8_t addr, i2c_master_dev_handle_t *dev)
 {
-    if (addr < 0x40 || addr >= 0x40 + NB_BAT) { *dev = NULL; return ESP_FAIL; }
-    *dev = &chip[addr - 0x40];
-    return ESP_OK;
+    /* comme ESP-IDF : ajouter un device ne prouve pas qu'il répond */
+    if (addr >= 0x20 && addr < 0x22) { *dev = &expanders[addr - 0x20]; return ESP_OK; }
+    if (addr >= 0x40 && addr < 0x40 + NB_CHIP) { *dev = &chip[addr - 0x40]; return ESP_OK; }
+    *dev = NULL;
+    return ESP_FAIL;
 }
 esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t) { return ESP_OK; }
-static esp_err_t tca_write(const uint8_t *tx, size_t len)
+static int tca_index(const void *d)
 {
-    if (tx[0] == TCA9535_REG_OUTPUT_PORT0) expander.writes++;
-    if (expander.nack_writes != 0) {
-        if (expander.nack_writes > 0) expander.nack_writes--;
+    return d == &expanders[0] ? 0 : (d == &expanders[1] ? 1 : -1);
+}
+static esp_err_t tca_write(int b, const uint8_t *tx, size_t len)
+{
+    fake_tca_t &expander_b = expanders[b];
+    if (!tca_on_bus[b]) return ESP_FAIL;
+    if (tx[0] == TCA9535_REG_OUTPUT_PORT0) expander_b.writes++;
+    if (expander_b.nack_writes != 0) {
+        if (expander_b.nack_writes > 0) expander_b.nack_writes--;
         return ESP_FAIL;
     }
-    for (size_t k = 1; k < len; k++) expander.reg[(tx[0] + k - 1) & 7] = tx[k];
-    if (expander.late_errors > 0) { expander.late_errors--; return ESP_FAIL; }
+    for (size_t k = 1; k < len; k++) expander_b.reg[(tx[0] + k - 1) & 7] = tx[k];
+    if (expander_b.late_errors > 0) { expander_b.late_errors--; return ESP_FAIL; }
     return ESP_OK;
 }
 esp_err_t i2c_master_transmit(i2c_master_dev_handle_t d, const uint8_t *tx, size_t len, int)
 {
-    if (d == &expander) return tca_write(tx, len);
+    if (tca_index(d) >= 0) return tca_write(tca_index(d), tx, len);
+    if (!chip_present[to_chip(d) - chip]) return ESP_FAIL;
     return chip_write(to_chip(d), tx[0], (uint16_t)((tx[1] << 8) | tx[2]));
 }
 esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t d, const uint8_t *tx, size_t,
                                       uint8_t *rx, size_t, int)
 {
+    if (tca_index(d) >= 0) {
+        if (!tca_on_bus[tca_index(d)]) return ESP_FAIL;
+        rx[0] = expanders[tca_index(d)].reg[tx[0] & 7];
+        return ESP_OK;
+    }
+    if (!chip_present[to_chip(d) - chip]) return ESP_FAIL;
     const uint16_t v = chip_read(to_chip(d), tx[0]);
     rx[0] = (uint8_t)(v >> 8);
     rx[1] = (uint8_t)(v & 0xFF);
@@ -168,13 +190,23 @@ bool bmu_i2c_bb_probe(bmu_i2c_bb_handle_t, uint8_t addr)
 {
     return addr >= 0x40 && addr < 0x40 + NB_BAT;
 }
+esp_err_t bmu_i2c_probe(i2c_master_bus_handle_t, uint8_t addr, TickType_t)
+{
+    if (addr >= 0x20 && addr < 0x22) return tca_on_bus[addr - 0x20] ? ESP_OK : ESP_FAIL;
+    if (addr >= 0x40 && addr < 0x40 + NB_CHIP) return (chip_present[addr - 0x40] && !probe_fails[addr - 0x40]) ? ESP_OK : ESP_FAIL;
+    return ESP_FAIL;
+}
 
 esp_err_t bmu_i2c_bb_write(bmu_i2c_bb_handle_t, uint8_t, const uint8_t *, size_t) { return ESP_OK; }
 
 /* État du MOSFET lu dans le registre de sortie : voie n sur P0.(3-n). */
-static bool mosfet_on(int ch) { return (expander.reg[TCA9535_REG_OUTPUT_PORT0] >> (3 - ch)) & 1; }
+static bool mosfet_on(int idx)
+{
+    return (expanders[idx / 4].reg[TCA9535_REG_OUTPUT_PORT0] >> (3 - idx % 4)) & 1;
+}
 
-int64_t esp_timer_get_time(void) { return 0; }
+static int64_t fake_us;
+int64_t esp_timer_get_time(void) { return fake_us; }
 
 /* ── Montage ───────────────────────────────────────────────────────── */
 static bmu_ina237_t ina[INA237_MAX_DEVICES];
@@ -195,8 +227,13 @@ static void boot(void)
 
 void setUp(void)
 {
-    memset(&expander, 0, sizeof(expander));
-    for (int i = 0; i < NB_BAT; i++) {
+    memset(expanders, 0, sizeof(expanders));
+    tca_on_bus[0] = true;
+    tca_on_bus[1] = false;
+    fake_us = 0;
+    for (int i = 0; i < NB_CHIP; i++) {
+        probe_fails[i] = false;
+        chip_present[i] = i < NB_BAT;
         chip_reset(&chip[i]);
         chip[i].current_a = 0.0;
         chip[i].bus_v = 27.0;
@@ -516,6 +553,255 @@ void test_bb_single_lost_write_accepted(void)
     TEST_ASSERT_TRUE(dev.ready);
 }
 
+/* ── Association par adresse et hotplug ────────────────────────────── */
+static bmu_ina237_t         ina2[BMU_MAX_BATTERIES];
+static bmu_tca9535_handle_t tca2[BMU_MAX_TCA];
+static uint8_t              nb_ina2, nb_tca2;
+static bool                 topo_ok2;
+static bmu_battery_manager_t mgr2;
+
+esp_err_t bmu_battery_manager_update_nb_ina(bmu_battery_manager_t *mgr, uint8_t n);
+
+/* Démarrage à deux cartes comme app_main : scans, rangement, protection,
+ * hotplug. Les capteurs retirés de chip_present avant l'appel manquent. */
+static void boot2(void)
+{
+    tca_on_bus[1] = true;
+    for (int i = NB_BAT; i < NB_CHIP; i++) chip_present[i] = true;
+}
+
+static void start2(void)
+{
+    memset(ina2, 0, sizeof(ina2));
+    memset(tca2, 0, sizeof(tca2));
+    nb_ina2 = nb_tca2 = 0;
+    bmu_ina237_scan_init(NULL, INA237_SHUNT_RESISTANCE_UOHM, TEST_MAX_CURRENT_A, ina2, &nb_ina2);
+    bmu_tca9535_scan_init(NULL, tca2, BMU_MAX_TCA, &nb_tca2);
+    bmu_protection_place_by_address(ina2, &nb_ina2, tca2, &nb_tca2);
+    topo_ok2 = bmu_protection_topology_complete(ina2, nb_ina2, tca2, nb_tca2);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_init(&prot, ina2, nb_ina2, tca2, nb_tca2));
+    bmu_battery_manager_init(&mgr2, ina2, nb_ina2);
+    bmu_hotplug_cfg_t cfg = {};
+    cfg.bus = &prot; /* non nul, inutilisé par le modèle */
+    cfg.ina_devices = ina2;
+    cfg.tca_devices = tca2;
+    cfg.nb_ina = &nb_ina2;
+    cfg.nb_tca = &nb_tca2;
+    cfg.topology_ok = &topo_ok2;
+    cfg.prot = &prot;
+    cfg.mgr = &mgr2;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_hotplug_init(&cfg));
+}
+
+static void run_cycles(int n)
+{
+    for (int k = 0; k < n; k++) {
+        const float fleet = bmu_protection_compute_fleet_max(&prot);
+        for (int i = 0; i < prot.nb_ina; i++) bmu_protection_check_battery_ex(&prot, i, fleet);
+    }
+}
+static void later(void) { fake_us += (BMU_RECONNECT_DELAY_MS + 1000) * 1000LL; }
+static void scans(int n) { for (int k = 0; k < n; k++) bmu_hotplug_scan_once(); }
+
+static void expect_on_mask(unsigned mask)
+{
+    unsigned got = 0;
+    for (int i = 0; i < NB_CHIP; i++) if (mosfet_on(i)) got |= 1u << i;
+    TEST_ASSERT_EQUAL_HEX16(mask, got);
+}
+
+static void connected2(void)
+{
+    boot2();
+    start2();
+    run_cycles(2);
+    expect_on_mask(0xFF);
+}
+
+void test_boot_places_by_address(void)
+{
+    boot2();
+    chip_present[1] = false;
+    start2();
+    TEST_ASSERT_EQUAL(8, nb_ina2);
+    TEST_ASSERT_FALSE(ina2[1].ready);
+    TEST_ASSERT_EQUAL_HEX8(0x42, ina2[2].addr);
+    TEST_ASSERT_EQUAL_HEX8(0x47, ina2[7].addr);
+    TEST_ASSERT_FALSE(topo_ok2);
+    run_cycles(3);
+    expect_on_mask(0x00);
+}
+
+/* La mesure d'un pack commande son propre interrupteur, sur les deux cartes. */
+void test_each_sensor_drives_its_own_switch(void)
+{
+    for (int k = 0; k < NB_CHIP; k++) {
+        setUp();
+        connected2();
+        chip[k].current_a = LIMIT_A + 0.1;
+        run_cycles(1);
+        expect_on_mask(0xFF & ~(1u << k));
+    }
+}
+
+void test_one_missed_probe_cuts_that_channel_only(void)
+{
+    connected2();
+    chip_present[2] = false;
+    scans(1);
+    expect_on_mask(0xFB);
+    TEST_ASSERT_TRUE(ina2[2].ready); /* pas encore retiré */
+    later();
+    run_cycles(2);
+    expect_on_mask(0xFB);
+    chip_present[2] = true;
+    scans(1);
+    run_cycles(2);
+    expect_on_mask(0xFF);
+}
+
+/* Sondage raté alors que les lectures passent encore : la voie reste coupée
+ * tant que le hotplug doute. */
+void test_held_channel_stays_off_although_readable(void)
+{
+    connected2();
+    probe_fails[6] = true;
+    scans(1);
+    later();
+    run_cycles(3);
+    expect_on_mask(0xBF);
+    TEST_ASSERT_EQUAL(BMU_STATE_DISCONNECTED, bmu_protection_get_state(&prot, 6));
+    TEST_ASSERT_EQUAL(1, prot.nb_switch[6]); /* aucune reconnexion comptée */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, bmu_protection_web_switch(&prot, 6, true));
+    TEST_ASSERT_FALSE(bmu_protection_may_close(&prot, 6));
+}
+
+void test_removal_needs_three_misses_and_leaves_a_hole(void)
+{
+    connected2();
+    chip_present[2] = false;
+    scans(2);
+    TEST_ASSERT_TRUE(ina2[2].ready);
+    scans(1);
+    TEST_ASSERT_FALSE(ina2[2].ready);
+    TEST_ASSERT_EQUAL_HEX8(0x43, ina2[3].addr);
+    TEST_ASSERT_EQUAL_HEX8(0x47, ina2[7].addr);
+    TEST_ASSERT_EQUAL(8, nb_ina2);
+    TEST_ASSERT_FALSE(topo_ok2);
+    later();
+    run_cycles(3);
+    expect_on_mask(0x00); /* dernière voie comprise */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, bmu_protection_web_switch(&prot, 2, true));
+    TEST_ASSERT_FALSE(bmu_protection_may_close(&prot, 2));
+    expect_on_mask(0x00);
+}
+
+void test_returning_sensor_keeps_its_slot_and_lock(void)
+{
+    connected2();
+    prot.nb_switch[2] = BMU_NB_SWITCH_MAX + 1;
+    run_cycles(1);
+    TEST_ASSERT_EQUAL(BMU_STATE_LOCKED, bmu_protection_get_state(&prot, 2));
+    chip_present[2] = false;
+    scans(3);
+    chip_present[2] = true;
+    scans(1);
+    TEST_ASSERT_EQUAL_HEX8(0x42, ina2[2].addr);
+    TEST_ASSERT_TRUE(topo_ok2);
+    TEST_ASSERT_EQUAL(BMU_STATE_LOCKED, bmu_protection_get_state(&prot, 2));
+    later();
+    run_cycles(2);
+    expect_on_mask(0xFB);
+}
+
+/* Un retrait et un retour dans le même sondage : même compte, deux voies
+ * signalées. */
+void test_swap_with_same_count_is_notified(void)
+{
+    connected2();
+    chip_present[1] = false;
+    scans(3);
+    chip_present[2] = false;
+    scans(2);
+    chip_present[1] = true;
+    prot.battery_voltages[1] = 12345.0f;
+    scans(1);
+    TEST_ASSERT_TRUE(ina2[1].ready);
+    TEST_ASSERT_FALSE(ina2[2].ready);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, bmu_protection_get_voltage(&prot, 1));
+    TEST_ASSERT_EQUAL(BMU_STATE_DISCONNECTED, bmu_protection_get_state(&prot, 2));
+    expect_on_mask(0xF9); /* le hotplug coupe les voies 2 et 3 lui-même */
+    run_cycles(1);
+    expect_on_mask(0x00); /* carte incomplète : la protection coupe tout */
+}
+
+/* Retrait puis retour vus entre deux cycles de protection : la voie revenue est
+ * signalée même si l'état mémorisé disait encore « connectée ». */
+void test_return_resets_a_stale_connected_state(void)
+{
+    connected2();
+    chip_present[2] = false;
+    scans(3);
+    chip_present[2] = true;
+    prot.battery_state[2] = BMU_STATE_CONNECTED;
+    scans(1);
+    TEST_ASSERT_EQUAL(BMU_STATE_DISCONNECTED, bmu_protection_get_state(&prot, 2));
+}
+
+void test_protection_never_closes_an_empty_slot(void)
+{
+    connected2();
+    chip_present[5] = false;
+    scans(3);
+    bmu_protection_reset_switch_count(&prot, 5);
+    later();
+    run_cycles(3);
+    TEST_ASSERT_FALSE(mosfet_on(5));
+    TEST_ASSERT_EQUAL(BMU_STATE_DISCONNECTED, bmu_protection_get_state(&prot, 5));
+}
+
+void test_lost_expander_is_cut_retried_and_reinitialised(void)
+{
+    connected2();
+    tca_on_bus[1] = false; /* ne répond plus, sorties restées à ON */
+    scans(3);
+    TEST_ASSERT_TRUE(tca2[1].lost);
+    TEST_ASSERT_TRUE(mosfet_on(4));
+    tca_on_bus[1] = true; /* le même composant revient sans avoir redémarré */
+    run_cycles(1);        /* l'ordre OFF passe sur le handle conservé */
+    TEST_ASSERT_FALSE(mosfet_on(4));
+    scans(1);
+    TEST_ASSERT_FALSE(tca2[1].lost);
+    TEST_ASSERT_TRUE(topo_ok2);
+    later();
+    run_cycles(2);
+    expect_on_mask(0xFF);
+}
+
+void test_bus_error_removes_nothing(void)
+{
+    connected2();
+    for (int i = 0; i < NB_CHIP; i++) chip_present[i] = false;
+    tca_on_bus[0] = tca_on_bus[1] = false;
+    scans(5);
+    TEST_ASSERT_TRUE(ina2[0].ready);
+    TEST_ASSERT_FALSE(tca2[0].lost);
+}
+
+void test_empty_slot_reports_no_stale_measure(void)
+{
+    connected2();
+    chip[2].current_a = 3.0;
+    bmu_battery_manager_sample(&mgr2, 1.0f);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 3.0f, bmu_battery_manager_get_last_current_a(&mgr2, 2));
+    chip_present[2] = false;
+    scans(3);
+    bmu_battery_manager_sample(&mgr2, 1.0f);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, bmu_battery_manager_get_last_current_a(&mgr2, 2));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, bmu_battery_manager_get_last_voltage_mv(&mgr2, 2));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 3.0f, bmu_battery_manager_get_ah_discharge(&mgr2, 2));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -557,5 +843,17 @@ int main(void)
     RUN_TEST(test_single_nack_at_init_accepted);
     RUN_TEST(test_single_lost_write_at_init_accepted);
     RUN_TEST(test_bb_single_lost_write_accepted);
+    RUN_TEST(test_boot_places_by_address);
+    RUN_TEST(test_each_sensor_drives_its_own_switch);
+    RUN_TEST(test_one_missed_probe_cuts_that_channel_only);
+    RUN_TEST(test_held_channel_stays_off_although_readable);
+    RUN_TEST(test_removal_needs_three_misses_and_leaves_a_hole);
+    RUN_TEST(test_returning_sensor_keeps_its_slot_and_lock);
+    RUN_TEST(test_swap_with_same_count_is_notified);
+    RUN_TEST(test_return_resets_a_stale_connected_state);
+    RUN_TEST(test_protection_never_closes_an_empty_slot);
+    RUN_TEST(test_lost_expander_is_cut_retried_and_reinitialised);
+    RUN_TEST(test_bus_error_removes_nothing);
+    RUN_TEST(test_empty_slot_reports_no_stale_measure);
     return UNITY_END();
 }

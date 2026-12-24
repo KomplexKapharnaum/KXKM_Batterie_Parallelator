@@ -43,6 +43,11 @@ esp_err_t bmu_hotplug_init(const bmu_hotplug_cfg_t *cfg);
 esp_err_t bmu_hotplug_start(void);
 
 /**
+ * @brief Run one scan cycle (called by the task; exposed for host tests).
+ */
+void bmu_hotplug_scan_once(void);
+
+/**
  * @brief Stop periodic scanning task.
  */
 esp_err_t bmu_hotplug_stop(void);

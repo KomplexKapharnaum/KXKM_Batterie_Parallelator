@@ -44,12 +44,84 @@ esp_err_t bmu_protection_init(bmu_protection_ctx_t *ctx,
     return ESP_OK;
 }
 
+/* ── Association par adresse ───────────────────────────────────────── */
+void bmu_protection_place_by_address(bmu_ina237_t ina[BMU_MAX_BATTERIES], uint8_t *nb_ina,
+                                     bmu_tca9535_handle_t tca[BMU_MAX_TCA], uint8_t *nb_tca)
+{
+    bmu_ina237_t found_ina[INA237_MAX_DEVICES] = {};
+    bmu_tca9535_handle_t found_tca[BMU_MAX_TCA] = {};
+    const int ni = *nb_ina < INA237_MAX_DEVICES ? *nb_ina : INA237_MAX_DEVICES;
+    const int nt = *nb_tca < BMU_MAX_TCA ? *nb_tca : BMU_MAX_TCA;
+    for (int i = 0; i < ni; i++) found_ina[i] = ina[i];
+    for (int t = 0; t < nt; t++) found_tca[t] = tca[t];
+    memset(ina, 0, BMU_MAX_BATTERIES * sizeof(*ina));
+    memset(tca, 0, BMU_MAX_TCA * sizeof(*tca));
+
+    int boards = 0;
+    for (int i = 0; i < ni; i++) {
+        const int slot = found_ina[i].addr - INA237_ADDR_MIN;
+        if (!found_ina[i].ready || slot < 0 || slot >= INA237_MAX_DEVICES) continue;
+        ina[slot] = found_ina[i];
+        if (slot / 4 + 1 > boards) boards = slot / 4 + 1;
+    }
+    for (int t = 0; t < nt; t++) {
+        const int board = found_tca[t].addr - TCA9535_BASE_ADDR;
+        if (found_tca[t].dev == NULL || board < 0 || board >= BMU_MAX_TCA) continue;
+        tca[board] = found_tca[t];
+        if (board + 1 > boards) boards = board + 1;
+    }
+    *nb_tca = (uint8_t)boards;
+    *nb_ina = (uint8_t)(boards * 4);
+}
+
+static bool tca_present(const bmu_tca9535_handle_t *tca)
+{
+    return tca->dev != NULL && !tca->lost;
+}
+
+bool bmu_protection_topology_complete(const bmu_ina237_t *ina, uint8_t nb_ina,
+                                      const bmu_tca9535_handle_t *tca, uint8_t nb_tca)
+{
+    bool any = false;
+    const int boards = (nb_ina + 3) / 4 > nb_tca ? (nb_ina + 3) / 4 : nb_tca;
+    for (int b = 0; b < boards; b++) {
+        const bool has_tca = b < nb_tca && tca_present(&tca[b]);
+        int sensors = 0;
+        for (int i = 4 * b; i < 4 * b + 4 && i < nb_ina; i++) {
+            if (ina[i].ready) sensors++;
+        }
+        if (!has_tca && sensors == 0) continue; /* carte absente en entier */
+        if (!has_tca || sensors != 4) return false;
+        any = true;
+    }
+    return any;
+}
+
+bool bmu_protection_topology_ok(const bmu_protection_ctx_t *ctx)
+{
+    return bmu_protection_topology_complete(ctx->ina_devices, ctx->nb_ina,
+                                            ctx->tca_devices, ctx->nb_tca);
+}
+
+bool bmu_protection_channel_present(const bmu_protection_ctx_t *ctx, int idx)
+{
+    return idx >= 0 && idx < ctx->nb_ina && idx / 4 < ctx->nb_tca &&
+           ctx->ina_devices[idx].ready && tca_present(&ctx->tca_devices[idx / 4]);
+}
+
+static bool may_switch_on(const bmu_protection_ctx_t *ctx, int idx)
+{
+    return bmu_protection_channel_present(ctx, idx) && !ctx->channel_hold[idx];
+}
+
 /* ── Helper: commande OFF sans temporisation, à répéter sans crainte ──
  * Le pilote TCA9535 ne réécrit pas une sortie déjà confirmée à OFF : tant que
  * l'écriture a réussi, l'appel ne coûte aucune transaction I2C. */
 static esp_err_t force_off(bmu_protection_ctx_t *ctx, int idx)
 {
-    if (idx < 0 || idx / 4 >= ctx->nb_tca) return ESP_ERR_INVALID_ARG;
+    if (idx < 0 || idx / 4 >= ctx->nb_tca || ctx->tca_devices[idx / 4].dev == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
 
     esp_err_t ret = bmu_tca9535_switch_battery(&ctx->tca_devices[idx / 4], idx % 4, false);
     if (ret != ESP_OK) {
@@ -58,6 +130,14 @@ static esp_err_t force_off(bmu_protection_ctx_t *ctx, int idx)
                  idx + 1, esp_err_to_name(ret), (unsigned long)ctx->off_fail_count[idx]);
     }
     return ret;
+}
+
+/* LED rouge d'une voie coupée ; sans effet si le TCA9535 n'est plus là. */
+static void led_red(bmu_protection_ctx_t *ctx, int idx)
+{
+    if (idx / 4 < ctx->nb_tca && tca_present(&ctx->tca_devices[idx / 4])) {
+        bmu_tca9535_set_led(&ctx->tca_devices[idx / 4], idx % 4, true, false);
+    }
 }
 
 static bool is_off_state(bmu_battery_state_t st)
@@ -72,6 +152,7 @@ static esp_err_t switch_battery(bmu_protection_ctx_t *ctx, int idx, bool on)
     int tca_idx = idx / 4;
     int channel = idx % 4;
     if (tca_idx >= ctx->nb_tca) return ESP_ERR_INVALID_ARG;
+    if (on && !may_switch_on(ctx, idx)) return ESP_ERR_INVALID_STATE;
 
     esp_err_t ret = on ? bmu_tca9535_switch_battery(&ctx->tca_devices[tca_idx], channel, true)
                        : force_off(ctx, idx);
@@ -157,10 +238,24 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
         if (cur == BMU_STATE_LOCKED) return ESP_OK;
     }
 
-    /* Fail-safe topologie (audit C2) : si Nb_TCA×4 ≠ Nb_INA, la cartographie
-     * switch↔batterie n'est pas fiable → ne connecter aucune batterie et
+    /* Voie sans capteur ou sans TCA9535, ou sondage hotplug raté : coupée,
+     * jamais reconnectée. */
+    if (!may_switch_on(ctx, idx)) {
+        force_off(ctx, idx);
+        led_red(ctx, idx);
+        if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
+            ctx->battery_voltages[idx] = 0;
+            ctx->battery_currents[idx] = 0;
+            xSemaphoreGive(ctx->state_mutex);
+        }
+        return ESP_OK;
+    }
+
+    /* Fail-safe topologie (audit C2) : si une carte est incomplète (Nb_TCA×4 ≠
+     * Nb_INA), l'installation n'est pas fiable → ne connecter aucune batterie et
      * forcer OFF. La tâche ne doit jamais rallumer sur topologie invalide. */
-    if (ctx->nb_tca * 4 != ctx->nb_ina) {
+    if (!bmu_protection_topology_ok(ctx)) {
         force_off(ctx, idx);
         if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
             ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
@@ -408,6 +503,7 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
 esp_err_t bmu_protection_all_off(bmu_protection_ctx_t *ctx)
 {
     for (int t = 0; t < ctx->nb_tca; t++) {
+        if (ctx->tca_devices[t].dev == NULL) continue;
         bmu_tca9535_all_off(&ctx->tca_devices[t]);
     }
     return ESP_OK;
@@ -423,6 +519,47 @@ esp_err_t bmu_protection_reset_switch_count(bmu_protection_ctx_t *ctx, int idx)
         xSemaphoreGive(ctx->state_mutex);
     }
     return ESP_OK;
+}
+
+void bmu_protection_set_channel_hold(bmu_protection_ctx_t *ctx, int idx, bool hold)
+{
+    if (idx < 0 || idx >= BMU_MAX_BATTERIES) return;
+    const bool was = ctx->channel_hold[idx];
+    ctx->channel_hold[idx] = hold;
+    if (!hold || was) return;
+
+    ESP_LOGW(TAG, "BAT[%d] voie coupée : capteur ou TCA9535 ne répond pas", idx + 1);
+    force_off(ctx, idx);
+    led_red(ctx, idx);
+    if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (ctx->battery_state[idx] != BMU_STATE_LOCKED) {
+            ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
+        }
+        xSemaphoreGive(ctx->state_mutex);
+    }
+}
+
+void bmu_protection_channel_changed(bmu_protection_ctx_t *ctx, int idx)
+{
+    if (idx < 0 || idx >= BMU_MAX_BATTERIES) return;
+    force_off(ctx, idx);
+    if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (ctx->battery_state[idx] != BMU_STATE_LOCKED) {
+            ctx->battery_state[idx] = BMU_STATE_DISCONNECTED;
+        }
+        ctx->battery_voltages[idx] = 0;
+        ctx->battery_currents[idx] = 0;
+        ctx->imbalance_count[idx] = 0;
+        ctx->v_suspect_count[idx] = 0;
+        ctx->ina_health[idx].score = BMU_HEALTH_SCORE_INIT;
+        ctx->ina_health[idx].consec_fails = 0;
+        xSemaphoreGive(ctx->state_mutex);
+    }
+}
+
+bool bmu_protection_may_close(bmu_protection_ctx_t *ctx, int idx)
+{
+    return may_switch_on(ctx, idx) && bmu_protection_get_state(ctx, idx) == BMU_STATE_CONNECTED;
 }
 
 bmu_battery_state_t bmu_protection_get_state(bmu_protection_ctx_t *ctx, int idx)
@@ -498,6 +635,11 @@ esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int idx, bool on)
     if (on && state == BMU_STATE_ERROR) {
         ESP_LOGW(TAG, "BAT[%d] web switch ON rejected — ERROR state", idx + 1);
         return ESP_ERR_NOT_ALLOWED;
+    }
+
+    if (on && !may_switch_on(ctx, idx)) {
+        ESP_LOGW(TAG, "BAT[%d] web switch ON rejected — capteur ou TCA absent", idx + 1);
+        return ESP_ERR_INVALID_STATE;
     }
 
     /* Pour switch ON: valider tension dans la plage securisee */
@@ -626,7 +768,7 @@ void bmu_protection_publish_snapshot(bmu_protection_ctx_t *ctx) {
         return; /* mutex indisponible — on saute la publication de ce cycle */
     }
     snap.nb_batteries = ctx->nb_ina;
-    snap.topology_ok = (ctx->nb_tca * 4 == ctx->nb_ina);
+    snap.topology_ok = bmu_protection_topology_ok(ctx);
     for (int i = 0; i < ctx->nb_ina; i++) {
         snap.battery[i].voltage_mv  = ctx->battery_voltages[i];
         snap.battery[i].state       = ctx->battery_state[i];
@@ -735,8 +877,7 @@ static void protection_task(void *arg) {
     for (int w = 0; w < 5; w++) {
         for (int i = 0; i < ctx->nb_ina; i++) {
             float v, c;
-            bmu_ina237_read_voltage_current(&ctx->ina_devices[i], &v, &c);
-            if (v > 0) ctx->battery_voltages[i] = v;
+            if (bmu_ina237_read_voltage_current(&ctx->ina_devices[i], &v, &c) == ESP_OK && v > 0) ctx->battery_voltages[i] = v;
         }
         vTaskDelay(pdMS_TO_TICKS(200));
     }

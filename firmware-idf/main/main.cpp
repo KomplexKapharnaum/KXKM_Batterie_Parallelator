@@ -442,9 +442,14 @@ extern "C" void app_main(void)
         bmu_ui_debug_set_device_count(nb_ina + nb_tca);
         bmu_ui_debug_log("I2C scan OK");
 
-        topology_ok = (nb_ina > 0) && (nb_tca > 0) && (nb_tca * 4 == nb_ina);
+        /* Chaque capteur et chaque TCA à l'emplacement donné par son adresse ;
+         * nb_ina et nb_tca deviennent des nombres d'emplacements. */
+        const uint8_t found_ina = nb_ina, found_tca = nb_tca;
+        bmu_protection_place_by_address(ina, &nb_ina, tca, &nb_tca);
+        topology_ok = bmu_protection_topology_complete(ina, nb_ina, tca, nb_tca);
         if (!topology_ok && (nb_ina > 0 || nb_tca > 0)) {
-            ESP_LOGW(TAG, "TOPOLOGY: %d TCA * 4 != %d INA", nb_tca, nb_ina);
+            ESP_LOGW(TAG, "TOPOLOGY incomplete: %d INA, %d TCA trouves pour %d carte(s)",
+                     found_ina, found_tca, nb_tca);
         }
         bmu_ui_debug_set_device_count(nb_ina + nb_tca);
         bmu_ui_debug_log("I2C scan OK");
@@ -503,7 +508,8 @@ extern "C" void app_main(void)
 
     /* Update topology for dual bus */
     {
-        bool bus1_ok = (nb_ina == 0 && nb_tca == 0) || (nb_tca * 4 == nb_ina);
+        bool bus1_ok = (nb_ina == 0 && nb_tca == 0) ||
+                       bmu_protection_topology_complete(ina, nb_ina, tca, nb_tca);
         bool bus2_ok = (nb_ina_bb == 0 && nb_tca_bb == 0) || (nb_tca_bb * 4 == nb_ina_bb);
         topology_ok = bus1_ok && bus2_ok;
         if (!topology_ok) {

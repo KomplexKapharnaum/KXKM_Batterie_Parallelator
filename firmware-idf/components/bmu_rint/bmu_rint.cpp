@@ -320,7 +320,10 @@ esp_err_t bmu_rint_measure(uint8_t battery_idx, bmu_rint_trigger_t trigger)
     }
 
     /* ── Étape 5 : switch ON (chemin nominal) ───────────────────────── */
-    bmu_tca9535_switch_battery(&s_prot->tca_devices[tca_idx], channel, true);
+    /* Jamais refermer une voie coupée entre-temps (protection, hotplug) */
+    if (bmu_protection_may_close(s_prot, battery_idx)) {
+        bmu_tca9535_switch_battery(&s_prot->tca_devices[tca_idx], channel, true);
+    }
     switched_off = false;
 
     /* ── Calcul et mise en cache ─────────────────────────────────────── */
@@ -338,7 +341,7 @@ esp_err_t bmu_rint_measure(uint8_t battery_idx, bmu_rint_trigger_t trigger)
 
 cleanup:
     /* Remet la batterie en ligne si elle a été déconnectée pendant la mesure */
-    if (switched_off) {
+    if (switched_off && bmu_protection_may_close(s_prot, battery_idx)) {
         bmu_tca9535_switch_battery(&s_prot->tca_devices[tca_idx], channel, true);
     }
     s_measuring = false;

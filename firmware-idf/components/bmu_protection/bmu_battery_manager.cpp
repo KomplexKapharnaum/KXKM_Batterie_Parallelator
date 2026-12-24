@@ -19,6 +19,42 @@ esp_err_t bmu_battery_manager_init(bmu_battery_manager_t *mgr,
     return ESP_OK;
 }
 
+void bmu_battery_manager_sample(bmu_battery_manager_t *mgr, float elapsed_h)
+{
+    for (int i = 0; i < mgr->nb_ina; i++) {
+        /* Emplacement vide : pas de dernière valeur périmée */
+        if (!mgr->ina_devices[i].ready) {
+            if (xSemaphoreTake(mgr->mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                mgr->last_voltage_mv[i] = 0;
+                mgr->last_current_a[i] = 0;
+                xSemaphoreGive(mgr->mutex);
+            }
+            continue;
+        }
+        float voltage_mv = 0.0f;
+        float current_a = 0;
+        if (bmu_ina237_read_voltage_current(&mgr->ina_devices[i], &voltage_mv, &current_a) != ESP_OK
+            || std::isnan(voltage_mv) || std::isnan(current_a))
+            continue;
+
+        if (xSemaphoreTake(mgr->mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            mgr->last_voltage_mv[i] = voltage_mv;
+            mgr->last_current_a[i] = current_a;
+            /* Deadband 50 mA (audit M5) : ne pas intégrer le bruit / le
+             * courant de fuite d'une batterie OFF (MOSFET ouvert → I≈0) —
+             * évite une dérive lente des compteurs Ah. */
+            if (elapsed_h > 0) {
+                if (current_a > 0.05f) {
+                    mgr->ah_discharge[i] += current_a * elapsed_h;
+                } else if (current_a < -0.05f) {
+                    mgr->ah_charge[i] += (-current_a) * elapsed_h;
+                }
+            }
+            xSemaphoreGive(mgr->mutex);
+        }
+    }
+}
+
 static void ah_task(void *pv)
 {
     bmu_battery_manager_t *mgr = (bmu_battery_manager_t *)pv;
@@ -31,29 +67,7 @@ static void ah_task(void *pv)
         float elapsed_h = (float)(now_us - last_us) / 3.6e9f;
         last_us = now_us;
 
-        for (int i = 0; i < mgr->nb_ina; i++) {
-            float voltage_mv = 0.0f;
-            float current_a = 0;
-            if (bmu_ina237_read_voltage_current(&mgr->ina_devices[i], &voltage_mv, &current_a) != ESP_OK
-                || std::isnan(voltage_mv) || std::isnan(current_a))
-                continue;
-
-            if (xSemaphoreTake(mgr->mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-                mgr->last_voltage_mv[i] = voltage_mv;
-                mgr->last_current_a[i] = current_a;
-                /* Deadband 50 mA (audit M5) : ne pas intégrer le bruit / le
-                 * courant de fuite d'une batterie OFF (MOSFET ouvert → I≈0) —
-                 * évite une dérive lente des compteurs Ah. */
-                if (elapsed_h > 0) {
-                    if (current_a > 0.05f) {
-                        mgr->ah_discharge[i] += current_a * elapsed_h;
-                    } else if (current_a < -0.05f) {
-                        mgr->ah_charge[i] += (-current_a) * elapsed_h;
-                    }
-                }
-                xSemaphoreGive(mgr->mutex);
-            }
-        }
+        bmu_battery_manager_sample(mgr, elapsed_h);
 
         /* Periodic log every ~100s */
         if (++sample % 100 == 0) {

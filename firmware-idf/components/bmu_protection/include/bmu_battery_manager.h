@@ -26,6 +26,8 @@ typedef struct {
 esp_err_t bmu_battery_manager_init(bmu_battery_manager_t *mgr,
                                     bmu_ina237_t *ina, uint8_t nb_ina);
 esp_err_t bmu_battery_manager_start(bmu_battery_manager_t *mgr);
+/** Une passe de lecture et d'intégration Ah (appelée par la tâche Ah). */
+void bmu_battery_manager_sample(bmu_battery_manager_t *mgr, float elapsed_h);
 esp_err_t bmu_battery_manager_get_summary(bmu_battery_manager_t *mgr,
                                           float *avg_voltage_mv,
                                           float *total_current_a,

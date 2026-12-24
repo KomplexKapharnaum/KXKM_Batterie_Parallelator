@@ -126,7 +126,7 @@ static int system_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         ble_topology_char_t topo;
         topo.nb_ina = prot->nb_ina;
         topo.nb_tca = prot->nb_tca;
-        topo.valid  = (prot->nb_tca > 0 && prot->nb_tca * 4 == prot->nb_ina) ? 1 : 0;
+        topo.valid  = bmu_protection_topology_ok(prot) ? 1 : 0;
         rc = os_mbuf_append(ctxt->om, &topo, sizeof(topo));
         break;
     }

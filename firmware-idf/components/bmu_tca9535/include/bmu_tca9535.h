@@ -46,6 +46,8 @@ typedef struct {
     uint8_t                 out_p0; /* cache local du registre Output Port 0  */
     uint8_t                 out_p1; /* cache local du registre Output Port 1  */
     uint8_t                 p0_unconfirmed; /* bits dont la dernière écriture a échoué */
+    bool                    lost;   /* ne répond plus au hotplug ; handle gardé
+                                     * pour continuer à demander la coupure    */
 } bmu_tca9535_handle_t;
 
 /* --------------------------------------------------------------------------
