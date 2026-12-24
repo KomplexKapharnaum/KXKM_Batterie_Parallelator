@@ -216,7 +216,8 @@ static int scan_new_ina(void)
         }
 
         esp_err_t ret = bmu_ina237_init(s_cfg.bus, addr,
-                                         INA237_SHUNT_RESISTANCE_UOHM, 10.0f,
+                                         INA237_SHUNT_RESISTANCE_UOHM,
+                                         INA237_CURRENT_FULL_SCALE_A,
                                          &s_cfg.ina_devices[cur]);
         if (ret == ESP_OK) {
             ESP_LOGI(TAG, "NEW INA237 @ 0x%02X → slot %d", addr, cur);

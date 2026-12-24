@@ -4,7 +4,7 @@
  * @file bmu_ina237.h
  * @brief Driver INA237 pour BMU — operations registre conformes datasheet TI SBOS945.
  *
- * Shunt : 2 mOhm, ADCRANGE=0 (+-163.84 mV), courant max mesurable ~81.92 A.
+ * Shunt : 2 mOhm, ADCRANGE=1 (+-40.96 mV), courant max mesurable 20.48 A.
  * Adresses I2C : 0x40-0x4F (16 capteurs max via solder jumpers JP17-JP20).
  */
 
@@ -65,6 +65,14 @@ extern "C" {
 
 /* ── Hardware BMU v2 ──────────────────────────────────────────────────────── */
 #define INA237_SHUNT_RESISTANCE_UOHM  2000  /* 2 mOhm = 2000 uOhm           */
+
+/* Échelle de courant : pleine échelle de l'entrée shunt en ADCRANGE=1
+ * (SBOSA20A Table 8-1, +-40.96 mV) divisée par le shunt = 20.48 A.
+ * SHUNT_CAL vaut alors 4096 et CURRENT sature en même temps que l'ADC. */
+#define INA237_ADCRANGE1_FULL_SCALE_UV 40960
+#define INA237_CURRENT_FULL_SCALE_MA \
+    (INA237_ADCRANGE1_FULL_SCALE_UV * 1000 / INA237_SHUNT_RESISTANCE_UOHM)
+#define INA237_CURRENT_FULL_SCALE_A   (INA237_CURRENT_FULL_SCALE_MA / 1000.0f)
 
 /**
  * @brief Contexte d'un capteur INA237 initialise.

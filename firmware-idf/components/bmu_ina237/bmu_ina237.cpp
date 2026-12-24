@@ -168,10 +168,15 @@ esp_err_t bmu_ina237_init(i2c_master_bus_handle_t bus, uint8_t addr,
 
     /* 2. Calcul SHUNT_CAL attendu (avant reset, pour le check survivance reboot)
      *    CURRENT_LSB = Max_Expected_Current / 2^15
-     *    SHUNT_CAL   = 819.2e6 * CURRENT_LSB * R_SHUNT                        */
+     *    SHUNT_CAL   = 819.2e6 * CURRENT_LSB * R_SHUNT, x4 si ADCRANGE=1      */
     ctx->current_lsb = max_current_a / 32768.0f;
     r_shunt_ohm = (float)r_shunt_uohm / 1000000.0f;
-    shunt_cal_f = 819.2e6f * ctx->current_lsb * r_shunt_ohm;
+    if (max_current_a * (float)r_shunt_uohm > INA237_ADCRANGE1_FULL_SCALE_UV * 1.0001f) {
+        ESP_LOGE(TAG, "[0x%02X] %.2f A dépasse l'entrée shunt ADCRANGE=1", addr, max_current_a);
+        ret = ESP_ERR_INVALID_ARG;
+        goto fail_remove_device;
+    }
+    shunt_cal_f = 4.0f * 819.2e6f * ctx->current_lsb * r_shunt_ohm;
     shunt_cal = (uint16_t)(shunt_cal_f + 0.5f);
 
     if (shunt_cal == 0) {
@@ -180,13 +185,21 @@ esp_err_t bmu_ina237_init(i2c_master_bus_handle_t bus, uint8_t addr,
         goto fail_remove_device;
     }
 
-    /* Check survivance soft reboot : si SHUNT_CAL lu correspond a la valeur
-     * attendue, les INA237 sont deja configures (VDD non coupe).
+    /* Check survivance soft reboot : si CONFIG, ADC_CONFIG et SHUNT_CAL
+     * correspondent aux valeurs attendues, les INA237 sont deja configures
+     * (VDD non coupe). SHUNT_CAL seul ne suffit pas : 4096 est aussi sa
+     * valeur de reset (SBOSA20A Table 7-7).
      * Skipper reset + writes pour eviter trafic I2C inutile et spin cumule
      * lors de la boucle retry x3 de app_main sur bus degrade.               */
     {
+        uint16_t current_cfg = 0;
+        uint16_t current_adc = 0;
         uint16_t current_cal = 0;
-        if (ina237_read_reg16_raw(ctx->dev, INA237_REG_SHUNT_CAL, &current_cal) == ESP_OK
+        if (ina237_read_reg16_raw(ctx->dev, INA237_REG_CONFIG, &current_cfg) == ESP_OK
+            && current_cfg == INA237_CONFIG_ADCRANGE_1
+            && ina237_read_reg16_raw(ctx->dev, INA237_REG_ADC_CONFIG, &current_adc) == ESP_OK
+            && current_adc == INA237_ADC_CONFIG_BMU
+            && ina237_read_reg16_raw(ctx->dev, INA237_REG_SHUNT_CAL, &current_cal) == ESP_OK
             && current_cal == shunt_cal) {
             ESP_LOGI(TAG, "[0x%02X] INA237 deja configure (SHUNT_CAL=0x%04X) — skip init writes",
                      addr, current_cal);
@@ -217,8 +230,8 @@ esp_err_t bmu_ina237_init(i2c_master_bus_handle_t bus, uint8_t addr,
     /* Attente post-reset (datasheet : typique 1 ms) */
     vTaskDelay(pdMS_TO_TICKS(INA237_RESET_DELAY_MS));
 
-    /* 4. CONFIG : ADCRANGE=0 (+-163.84 mV), pas de delai de conversion */
-    ret = ina237_write_reg16_retry(ctx->dev, INA237_REG_CONFIG, INA237_CONFIG_ADCRANGE_0);
+    /* 4. CONFIG : ADCRANGE=1 (+-40.96 mV), pas de delai de conversion */
+    ret = ina237_write_reg16_retry(ctx->dev, INA237_REG_CONFIG, INA237_CONFIG_ADCRANGE_1);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "[0x%02X] Echec ecriture CONFIG: %s", addr, esp_err_to_name(ret));
         goto fail_remove_device;
@@ -515,9 +528,17 @@ esp_err_t bmu_ina237_bb_init(bmu_i2c_bb_handle_t bb, uint8_t addr,
     vTaskDelay(pdMS_TO_TICKS(2));
 
     ctx->current_lsb = max_current_a / 32768.0f;
-    float shunt_cal = 819.2e6f * ctx->current_lsb * (float)r_shunt_uohm / 1e6f;
+    if (max_current_a * (float)r_shunt_uohm > INA237_ADCRANGE1_FULL_SCALE_UV * 1.0001f) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    float shunt_cal = 4.0f * 819.2e6f * ctx->current_lsb * (float)r_shunt_uohm / 1e6f;
     uint16_t cal_reg = (uint16_t)(shunt_cal + 0.5f);
-    bmu_i2c_bb_write_reg16(bb, addr, INA237_REG_SHUNT_CAL, cal_reg);
+    /* CONFIG et SHUNT_CAL doivent concorder, sinon le courant est lu /4 */
+    ret = bmu_i2c_bb_write_reg16(bb, addr, INA237_REG_CONFIG, INA237_CONFIG_ADCRANGE_1);
+    if (ret == ESP_OK) {
+        ret = bmu_i2c_bb_write_reg16(bb, addr, INA237_REG_SHUNT_CAL, cal_reg);
+    }
+    if (ret != ESP_OK) return ret;
     bmu_i2c_bb_write_reg16(bb, addr, INA237_REG_ADC_CONFIG, INA237_ADC_CONFIG_BMU);
 
     ctx->ready = true;

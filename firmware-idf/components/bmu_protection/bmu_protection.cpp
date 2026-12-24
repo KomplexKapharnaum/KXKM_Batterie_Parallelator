@@ -10,6 +10,13 @@
 
 static const char *TAG = "BATT";
 
+/* Un seuil au-delà de la pleine échelle INA237 ne déclencherait jamais. */
+static_assert((long long)BMU_MAX_CURRENT_MA < INA237_CURRENT_FULL_SCALE_MA,
+              "BMU_MAX_CURRENT_MA dépasse le courant mesurable par l'INA237");
+static_assert((long long)BMU_OVERCURRENT_FACTOR * BMU_MAX_CURRENT_MA
+                  < 1000LL * INA237_CURRENT_FULL_SCALE_MA,
+              "seuil d'erreur de surintensité non mesurable par l'INA237");
+
 /* Milliseconds since boot */
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 
@@ -232,8 +239,12 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
      *  - sur-tension (v_mv > MAX) : une source en sur-tension déversée sur le
      *    bus parallèle est dangereuse ; l'ancien test `v_mv < 0` était mort et
      *    laissait la sur-tension tomber en DISCONNECTED réversible (audit C1).
-     *  - sur-courant franc (|I| > facteur × max). */
-    if (v_mv > BMU_MAX_VOLTAGE_MV || fabs(i_a) > overcurrent_a) {
+     *  - sur-courant franc (|I| > facteur × max) ;
+     *  - registre de courant saturé (valeur réelle inconnue, plus grande) ;
+     *  - capteur calibré trop court pour le seuil d'erreur (fail-safe). */
+    const float saturation_a = ctx->ina_devices[idx].current_lsb * 32767.0f;
+    if (v_mv > BMU_MAX_VOLTAGE_MV || fabs(i_a) > overcurrent_a ||
+        fabs(i_a) >= saturation_a || saturation_a <= overcurrent_a) {
         state = BMU_STATE_ERROR;
     }
     /* No voltage detected */

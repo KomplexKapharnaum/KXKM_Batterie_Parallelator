@@ -429,7 +429,7 @@ extern "C" void app_main(void)
                 break;
             }
 
-            bmu_ina237_scan_init(i2c_bus, 2000, 10.0f, ina, &nb_ina);
+            bmu_ina237_scan_init(i2c_bus, 2000, INA237_CURRENT_FULL_SCALE_A, ina, &nb_ina);
             ESP_LOGI(TAG, "INA237: %d", nb_ina);
 
             vTaskDelay(pdMS_TO_TICKS(10));
@@ -489,7 +489,7 @@ extern "C" void app_main(void)
         if (bmu_i2c_bb_init(&bb_cfg, &bb_bus) == ESP_OK) {
             ESP_LOGI(TAG, "I2C bus 2 (bit-bang) OK");
 
-            bmu_ina237_bb_scan_init(bb_bus, 2000, 10.0f, ina_bb, &nb_ina_bb);
+            bmu_ina237_bb_scan_init(bb_bus, 2000, INA237_CURRENT_FULL_SCALE_A, ina_bb, &nb_ina_bb);
             ESP_LOGI(TAG, "Bus 2 INA237: %d", nb_ina_bb);
 
             vTaskDelay(pdMS_TO_TICKS(10));
