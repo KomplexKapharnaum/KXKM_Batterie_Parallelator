@@ -212,34 +212,45 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
 
     bmu_i2c_health_record_success(&ctx->ina_health[idx]);
 
-    /* Rejet des lectures aberrantes — donnee corrompue par glitch I2C.
-     * Symptomes observes : V/2 (14.4V au lieu de 28.8V), V*1.4 (40V).
-     * Filtre : si la batterie est CONNECTED/RECONNECTING et que la tension
-     * s'ecarte de >30% de la derniere valeur connue, c'est un artefact. */
-    if (v_mv > 35000 || fabs(i_a) > 50.0f) {
-        ESP_LOGW(TAG, "BAT[%d] lecture aberrante V=%.0f I=%.1f — skip",
-                 idx + 1, v_mv, i_a);
+    const float overcurrent_a = (BMU_OVERCURRENT_FACTOR / 1000.0f) * (BMU_MAX_CURRENT_MA / 1000.0f);
+    const float saturation_a = ctx->ina_devices[idx].current_lsb * 32767.0f;
+    const bool current_fault = !is_current_in_range(i_a) || fabs(i_a) > overcurrent_a ||
+                               fabs(i_a) >= saturation_a || saturation_a <= overcurrent_a;
+
+    /* Tension suspecte (> 35 V, ou saut de plus de 30 % par rapport à la
+     * dernière valeur acceptée) : parasite tant qu'elle est isolée, défaut réel
+     * au bout de BMU_V_SUSPECT_CONFIRM_CYCLES lectures consécutives. Le
+     * courant, lui, est toujours évalué. */
+    float prev_v = 0;
+    if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        prev_v = ctx->battery_voltages[idx];
+        xSemaphoreGive(ctx->state_mutex);
+    }
+    const bool v_jump = prev_v > 10000 && v_mv > 1000 &&
+                        (v_mv / prev_v < 0.7f || v_mv / prev_v > 1.3f);
+    const bool v_suspect = v_mv > 35000 || v_jump;
+    bool v_confirmed = false;
+    if (!v_suspect) {
+        ctx->v_suspect_count[idx] = 0;
+    } else {
+        if (ctx->v_suspect_count[idx] < BMU_V_SUSPECT_CONFIRM_CYCLES) {
+            ctx->v_suspect_count[idx]++;
+        }
+        v_confirmed = ctx->v_suspect_count[idx] >= BMU_V_SUSPECT_CONFIRM_CYCLES;
+        ESP_LOGW(TAG, "BAT[%d] tension suspecte %.0f→%.0f mV I=%.1f (%d/%d)",
+                 idx + 1, prev_v, v_mv, i_a, ctx->v_suspect_count[idx],
+                 BMU_V_SUSPECT_CONFIRM_CYCLES);
+    }
+    const bool v_rejected = v_suspect && !v_confirmed;
+    if (v_rejected && !current_fault) {
         return ESP_ERR_INVALID_RESPONSE;
     }
-    {
-        float prev_v = 0;
-        if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-            prev_v = ctx->battery_voltages[idx];
-            xSemaphoreGive(ctx->state_mutex);
-        }
-        if (prev_v > 10000 && v_mv > 1000) {
-            float ratio = v_mv / prev_v;
-            if (ratio < 0.7f || ratio > 1.3f) {
-                ESP_LOGW(TAG, "BAT[%d] saut V: %.0f→%.0f (%.0f%%) — skip",
-                         idx + 1, prev_v, v_mv, (ratio - 1.0f) * 100.0f);
-                return ESP_ERR_INVALID_RESPONSE;
-            }
-        }
-    }
+    if (v_confirmed) ctx->v_suspect_count[idx] = 0;
 
-    /* Cache voltage and current (mutex-protected) */
+    /* Cache voltage and current (mutex-protected). Une tension non confirmée
+     * ne remplace pas la référence. */
     if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        ctx->battery_voltages[idx] = v_mv;
+        if (!v_rejected) ctx->battery_voltages[idx] = v_mv;
         ctx->battery_currents[idx] = i_a;
         xSemaphoreGive(ctx->state_mutex);
     }
@@ -261,9 +272,6 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
     /* ── Determine state ──────────────────────────────────────────── */
     bmu_battery_state_t state;
 
-    /* Overcurrent ERROR: |I| > factor * max_current */
-    const float overcurrent_a = (BMU_OVERCURRENT_FACTOR / 1000.0f) * (BMU_MAX_CURRENT_MA / 1000.0f);
-
     /* Défaut DUR → ERROR (OFF immédiat, pas de boucle de reconnexion) :
      *  - sur-tension (v_mv > MAX) : une source en sur-tension déversée sur le
      *    bus parallèle est dangereuse ; l'ancien test `v_mv < 0` était mort et
@@ -271,7 +279,6 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
      *  - sur-courant franc (|I| > facteur × max) ;
      *  - registre de courant saturé (valeur réelle inconnue, plus grande) ;
      *  - capteur calibré trop court pour le seuil d'erreur (fail-safe). */
-    const float saturation_a = ctx->ina_devices[idx].current_lsb * 32767.0f;
     if (v_mv > BMU_MAX_VOLTAGE_MV || fabs(i_a) > overcurrent_a ||
         fabs(i_a) >= saturation_a || saturation_a <= overcurrent_a) {
         state = BMU_STATE_ERROR;
@@ -293,7 +300,8 @@ esp_err_t bmu_protection_check_battery_ex(bmu_protection_ctx_t *ctx, int idx, fl
         return ESP_OK; /* Locked — no further processing until reboot */
     }
     /* Protection checks: voltage, current, imbalance */
-    else if (!is_voltage_in_range(v_mv) || !is_current_in_range(i_a)) {
+    else if (!is_voltage_in_range(v_mv) || !is_current_in_range(i_a) ||
+             (v_confirmed && v_jump)) {
         /* Voltage ou courant hors range — deconnexion immediate */
         state = BMU_STATE_DISCONNECTED;
         ctx->imbalance_count[idx] = 0;

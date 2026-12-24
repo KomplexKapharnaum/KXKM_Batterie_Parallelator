@@ -38,6 +38,7 @@ typedef struct {
     int64_t               reconnect_time_ms[BMU_MAX_BATTERIES];
     bmu_battery_state_t   battery_state[BMU_MAX_BATTERIES];
     uint8_t               imbalance_count[BMU_MAX_BATTERIES]; /**< Consecutive imbalance cycles */
+    uint8_t               v_suspect_count[BMU_MAX_BATTERIES]; /**< Tensions suspectes consécutives */
     bmu_device_health_t   ina_health[BMU_MAX_BATTERIES];     /**< Per-INA I2C health score */
 
     uint32_t              off_fail_count[BMU_MAX_BATTERIES]; /**< Ordres OFF non confirmés */
@@ -50,6 +51,9 @@ typedef struct {
 } bmu_protection_ctx_t;
 
 #define BMU_IMBALANCE_CONFIRM_CYCLES 3  /**< Cycles d'imbalance avant disconnect */
+/** Lectures consécutives avant de croire une tension suspecte : un parasite
+ *  observé est isolé, et à 200 ms par cycle la coupure reste sous 0,6 s. */
+#define BMU_V_SUSPECT_CONFIRM_CYCLES 3
 
 esp_err_t bmu_protection_init(bmu_protection_ctx_t *ctx,
                                bmu_ina237_t *ina, uint8_t nb_ina,

@@ -430,6 +430,69 @@ void test_off_after_failed_on_is_written(void)
     TEST_ASSERT_FALSE(mosfet_on(0));
 }
 
+/* ── Filtre de tension ─────────────────────────────────────────────── */
+static bmu_battery_state_t connected_then_read(double volts, double amps)
+{
+    connect_then(0.0);
+    chip[0].bus_v = volts;
+    chip[0].current_a = amps;
+    return cycle();
+}
+
+/* La surintensité coupe dès la première lecture, tension rejetée ou non. */
+void test_overcurrent_with_collapsed_voltage(void)
+{
+    TEST_ASSERT_EQUAL(BMU_STATE_ERROR, connected_then_read(15.0, 18.0));
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+void test_overcurrent_with_voltage_above_35v(void)
+{
+    TEST_ASSERT_EQUAL(BMU_STATE_ERROR, connected_then_read(36.0, 12.0));
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+void test_current_limit_with_collapsed_voltage(void)
+{
+    TEST_ASSERT_EQUAL(BMU_STATE_DISCONNECTED, connected_then_read(15.0, LIMIT_A + 0.1));
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+/* Tension seule : deux lectures tolérées, la troisième coupe. */
+static void expect_cut_on_third(double volts, bmu_battery_state_t state)
+{
+    TEST_ASSERT_EQUAL(BMU_STATE_CONNECTED, connected_then_read(volts, 0.0));
+    TEST_ASSERT_EQUAL(BMU_STATE_CONNECTED, cycle());
+    TEST_ASSERT_TRUE(mosfet_on(0));
+    TEST_ASSERT_EQUAL(state, cycle());
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_FLOAT_WITHIN(10.0f, (float)volts * 1000.0f, bmu_protection_get_voltage(&prot, 0));
+}
+void test_persistent_drop_cuts(void)       { expect_cut_on_third(15.0, BMU_STATE_DISCONNECTED); }
+void test_persistent_above_35v_cuts(void)  { expect_cut_on_third(36.0, BMU_STATE_ERROR); }
+
+void test_isolated_glitches_do_not_cut(void)
+{
+    connect_then(0.0);
+    for (int k = 0; k < 6; k++) {
+        chip[0].bus_v = (k & 1) ? 36.0 : 14.4;
+        cycle();
+        cycle();
+        chip[0].bus_v = 27.0;
+        TEST_ASSERT_EQUAL(BMU_STATE_CONNECTED, cycle());
+        TEST_ASSERT_TRUE(mosfet_on(0));
+    }
+}
+
+/* Saut persistant qui reste dans la plage : la voie est tout de même coupée. */
+void test_persistent_jump_inside_range_cuts(void)
+{
+    connect_then(0.0);
+    prot.battery_voltages[0] = 40000.0f;
+    cycle();
+    cycle();
+    TEST_ASSERT_EQUAL(BMU_STATE_DISCONNECTED, cycle());
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
 /* ── Parasite à l'initialisation ───────────────────────────────────── */
 static void expect_accepted_after_glitch(int reg, int fault)
 {
@@ -484,6 +547,13 @@ int main(void)
     RUN_TEST(test_web_off_nack_is_retried);
     RUN_TEST(test_all_off_nack_is_retried);
     RUN_TEST(test_off_after_failed_on_is_written);
+    RUN_TEST(test_overcurrent_with_collapsed_voltage);
+    RUN_TEST(test_overcurrent_with_voltage_above_35v);
+    RUN_TEST(test_current_limit_with_collapsed_voltage);
+    RUN_TEST(test_persistent_drop_cuts);
+    RUN_TEST(test_persistent_above_35v_cuts);
+    RUN_TEST(test_isolated_glitches_do_not_cut);
+    RUN_TEST(test_persistent_jump_inside_range_cuts);
     RUN_TEST(test_single_nack_at_init_accepted);
     RUN_TEST(test_single_lost_write_at_init_accepted);
     RUN_TEST(test_bb_single_lost_write_accepted);
