@@ -43,7 +43,7 @@ channel open, until the store is reset (screen or paired BLE).
 | Task | Priority | Stack (bytes) | Period | Notes |
 |------|----------|---------------|--------|-------|
 | `protection` | 8 | 8192 | 200 ms | sole owner of the MOSFET outputs |
-| `vedirect` | 5 | 4096 | on UART data | only with `CONFIG_BMU_VEDIRECT_ENABLED` (default n) |
+| `vedirect` | 5 | 4096 | on UART data | `CONFIG_BMU_VEDIRECT_ENABLED` (enabled in `sdkconfig.defaults`, RX on GPIO21) |
 | `hotplug` | 3 | 3072 | 10 s | `CONFIG_BMU_I2C_HOTPLUG_*` |
 | `rint` | 2 | 4096 | on request | R_int measurement |
 | `Ah_all` | 1 | 4096 | 1 s | Ah integration |

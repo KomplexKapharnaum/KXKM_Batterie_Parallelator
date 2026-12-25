@@ -56,3 +56,9 @@ CONFIG_BT_NIMBLE_NVS_PERSIST=y
 CONFIG_BT_NIMBLE_MAX_CCCDS=90
 # Code d'appairage affiché en grand
 CONFIG_LV_FONT_MONTSERRAT_32=y
+
+# VE.Direct (entrée série Victron) activé par décision du propriétaire
+# (2026-12-25). RX sur GPIO21 = PMOD1 IO5 du dock BOX-3 (BSP esp-box-3.h),
+# 19200 bauds, pas de TX. Câblage et niveau du signal à vérifier avant de
+# brancher un appareil : la broche n'apparaît pas au schéma du BMU.
+CONFIG_BMU_VEDIRECT_ENABLED=y
