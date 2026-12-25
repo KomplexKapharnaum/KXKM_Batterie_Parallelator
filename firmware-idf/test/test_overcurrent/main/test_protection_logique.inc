@@ -285,7 +285,10 @@ void test_l6_voltage_bounds(void)
     expect_bound(MIN_V - VBUS_LSB_V, BMU_STATE_DISCONNECTED, false);
     expect_bound(MIN_V, BMU_STATE_CONNECTED, true);
     expect_bound(MAX_V, BMU_STATE_CONNECTED, true);
-    expect_bound(MAX_V + VBUS_LSB_V, BMU_STATE_ERROR, false);
+    /* Au-dessus du profil : coupée, ERROR seulement au-delà de 30 000 mV ou si
+     * la surtension persiste (test_decisions.inc) */
+    expect_bound(MAX_V + VBUS_LSB_V, BMU_STATE_DISCONNECTED, false);
+    expect_bound(BMU_ABS_MAX_VOLTAGE_MV / 1000.0 + VBUS_LSB_V, BMU_STATE_ERROR, false);
     /* revenue à 27 V : la surtension reste verrouillée */
     chip[0].bus_v = 27.0;
     later();
@@ -365,8 +368,9 @@ void test_l8_manual_on_follows_the_closing_conditions(void)
     prot.nb_switch[0] = BMU_NB_SWITCH_MAX + 1;              /* LOCKED */
     tick(); expect_on_refused();
     boot_with_channel0_off();
-    chip[0].current_a = ERROR_A + 0.1; tick();              /* ERROR */
-    chip[0].current_a = 0.0; tick(); expect_on_refused();
+    chip[0].bus_v = 30.1; tick();                           /* ERROR */
+    TEST_ASSERT_EQUAL(BMU_STATE_ERROR, bmu_protection_get_state(&prot, 0));
+    chip[0].bus_v = 27.0; tick(); expect_on_refused();
     boot_with_channel0_off();
     tick();
     TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 0, true));

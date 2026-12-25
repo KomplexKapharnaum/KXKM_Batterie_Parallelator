@@ -1544,6 +1544,7 @@ void test_blind_off_retry_is_bounded(void)
 
 #include "test_protection_logique.inc"
 #include "test_chimie_passante.inc"
+#include "test_decisions.inc"
 
 int main(void)
 {
@@ -1638,5 +1639,6 @@ int main(void)
     RUN_TEST(test_blind_off_retry_is_bounded);
     run_logic_tests();
     run_chemistry_stray_tests();
+    run_decision_tests();
     return UNITY_END();
 }

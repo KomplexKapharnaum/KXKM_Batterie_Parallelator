@@ -345,6 +345,7 @@ static inline bool ble_reset_action(uint8_t action, bmu_cmd_type_t *cmd)
     case 1: *cmd = CMD_UNLOCK_ALL; return true;
     case 2: *cmd = CMD_CONFIRM_BOARD_REMOVED; return true;   /* une voie */
     case 3: *cmd = CMD_RESET_STORE; return true;
+    case 4: *cmd = CMD_CHARGE_FLEET; return true; /* groupe : soumis au débit ON */
     default: return false;
     }
 }

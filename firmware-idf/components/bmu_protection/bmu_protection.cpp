@@ -28,7 +28,7 @@ static_assert(BMU_MIN_VOLTAGE_MV < BMU_RETURN_VOLTAGE_MV &&
                   BMU_RETURN_VOLTAGE_MV < BMU_MAX_VOLTAGE_MV,
               "seuils du profil : bas < retour < haut");
 static_assert(BMU_MIN_VOLTAGE_MV >= 24000, "seuil bas sous 24 000 mV");
-static_assert(BMU_MAX_VOLTAGE_MV <= 30000, "seuil haut au-dessus de 30 000 mV");
+static_assert(BMU_MAX_VOLTAGE_MV <= BMU_ABS_MAX_VOLTAGE_MV, "seuil haut au-dessus de 30 000 mV");
 /* Un saut entre deux valeurs de la plage n'est pas tenu pour un parasite. */
 static_assert(BMU_MAX_VOLTAGE_MV < V_SUSPECT_MV &&
                   BMU_MAX_VOLTAGE_MV * 10 < BMU_MIN_VOLTAGE_MV * V_JUMP_HIGH_TENTHS &&
@@ -235,7 +235,8 @@ static void note_cut(bmu_protection_ctx_t *ctx, int idx, bmu_cut_cause_t cause)
 {
     if (!ctx->was_on[idx] || ctx->off_unconfirmed[idx]) return;
     ctx->cut_cause[idx] = cause;
-    if (cause == BMU_CUT_UNDERVOLTAGE) ctx->return_required[idx] = true;
+    /* Le seuil de retour n'est exigé qu'après relecture, tous les OFF partis */
+    if (cause == BMU_CUT_UNDERVOLTAGE) ctx->uv_check_mask |= 1u << idx;
 }
 
 static void set_stray(bmu_protection_ctx_t *ctx, int idx, bool stray)
@@ -332,10 +333,11 @@ static void cut(bmu_protection_ctx_t *ctx, int idx, bmu_cut_cause_t cause)
 }
 
 /* L'ordre OFF est déjà parti. */
-static void latch_error(bmu_protection_ctx_t *ctx, int idx)
+static void latch_error(bmu_protection_ctx_t *ctx, int idx, bmu_cut_cause_t cause)
 {
     if (!ctx->error_latched[idx]) {
         ctx->error_latched[idx] = true;
+        ctx->error_cause[idx] = cause;
         ctx->store_dirty = true;
     }
     ctx->rint_open[idx] = false;
@@ -378,31 +380,48 @@ static bool is_current_in_range(float current_a)
  * nombreux dans une fenêtre BMU_VOLTAGE_DIFF_MV. Bus alimenté : écart avec la
  * tension de bus estimée, dans les deux sens. */
 
-/* Sur le bus : commandée fermée, peut-être passante, ou passante hors commande. */
-static bool on_bus(const bmu_protection_ctx_t *ctx, int idx)
-{
-    return ctx->closed[idx] || ctx->stray_current[idx];
-}
-
-/* Aucune voie fermée ou peut-être passante. */
-static bool bus_is_empty(const bmu_protection_ctx_t *ctx)
+/* Au moins une voie passante hors commande : plus aucune fermeture
+ * automatique. */
+static bool any_stray(const bmu_protection_ctx_t *ctx)
 {
     for (int j = 0; j < BMU_MAX_BATTERIES; j++) {
-        if (on_bus(ctx, j)) return false;
+        if (ctx->stray_current[j]) return true;
+    }
+    return false;
+}
+
+/* Aucune voie commandée fermée ou peut-être passante : attente et sélection du
+ * groupe, même si une voie passante hors commande alimente le bus. */
+static bool no_commanded_channel(const bmu_protection_ctx_t *ctx)
+{
+    for (int j = 0; j < BMU_MAX_BATTERIES; j++) {
+        if (ctx->closed[j]) return false;
     }
     return true;
 }
 
+/* Rien ne donne une tension au bus. */
+static bool bus_unpowered(const bmu_protection_ctx_t *ctx)
+{
+    return no_commanded_channel(ctx) && !any_stray(ctx);
+}
+
 /* Moyenne de (tension mesurée - courant x résistance aval) sur les voies
- * fermées et mesurées (A x mohm = mV). Le signe suppose une décharge positive :
- * sens du courant à vérifier au banc. */
+ * commandées fermées (A x mohm = mV). Une voie passante hors commande, mesurée
+ * côté batterie, peut différer du bus : elle ne sert que s'il n'y a aucune voie
+ * commandée. Le signe suppose une décharge positive : sens du courant à
+ * vérifier au banc. */
 static esp_err_t bus_estimate(const bmu_protection_ctx_t *ctx, float *bus_mv)
 {
+    bool commanded = false;
+    for (int j = 0; j < BMU_MAX_BATTERIES; j++) {
+        /* Carte perdue : peut-être passante, mais ne donne pas la tension */
+        if (ctx->closed[j] && tca_present(&ctx->tca_devices[j / 4])) commanded = true;
+    }
     int references = 0;
     float sum_mv = 0;
     for (int j = 0; j < BMU_MAX_BATTERIES; j++) {
-        if (!on_bus(ctx, j)) continue;
-        /* Carte perdue : peut-être passante, mais ne donne pas la tension */
+        if (!(commanded ? ctx->closed[j] : ctx->stray_current[j])) continue;
         if (!tca_present(&ctx->tca_devices[j / 4])) continue;
         /* Voie passante non mesurée : bus inconnu */
         if (!ctx->meas_ok[j] || ctx->battery_voltages[j] <= 0) return ESP_ERR_INVALID_STATE;
@@ -416,7 +435,7 @@ static esp_err_t bus_estimate(const bmu_protection_ctx_t *ctx, float *bus_mv)
 
 static esp_err_t reference_check(const bmu_protection_ctx_t *ctx, float v_mv)
 {
-    if (bus_is_empty(ctx)) return ESP_OK;
+    if (bus_unpowered(ctx)) return ESP_OK;
     float bus_mv = 0;
     const esp_err_t ret = bus_estimate(ctx, &bus_mv);
     if (ret != ESP_OK) return ret;
@@ -503,7 +522,10 @@ static bool bus_waiting(const bmu_protection_ctx_t *ctx, int except)
             continue;
         }
         /* Compteur au maximum : elle sera verrouillée, pas fermée */
-        if (ctx->nb_switch[j] >= BMU_NB_SWITCH_MAX && !ctx->overload_reclose[j]) continue;
+        if (ctx->nb_switch[j] >= BMU_NB_SWITCH_MAX && !ctx->overload_reclose[j] &&
+            !(ctx->charge_mask & (1u << j))) {
+            continue;
+        }
         if (ctx->cut_seen[j] && now_ms() - ctx->cut_time_ms[j] <= BMU_RECONNECT_DELAY_MS) return true;
     }
     return false;
@@ -513,7 +535,8 @@ static esp_err_t close_allowed(const bmu_protection_ctx_t *ctx, int idx, unsigne
 {
     const esp_err_t ret = channel_ready(ctx, idx, opts);
     if (ret != ESP_OK) return ret;
-    if (bus_is_empty(ctx)) return bus_waiting(ctx, idx) ? ESP_ERR_NOT_FINISHED : ESP_OK;
+    if (any_stray(ctx)) return ESP_ERR_INVALID_STATE;
+    if (no_commanded_channel(ctx) && bus_waiting(ctx, idx)) return ESP_ERR_NOT_FINISHED;
     return reference_check(ctx, ctx->battery_voltages[idx]);
 }
 
@@ -566,6 +589,7 @@ static uint32_t close_group(bmu_protection_ctx_t *ctx, uint32_t group)
         ctx->overload_reclose[i] = false;
         ctx->close_fail[i] = 0;
         ctx->return_required[i] = false;
+        ctx->charge_mask &= ~(1u << i);
         set_stray(ctx, i, false);
         ctx->connected_since_ms[i] = now_ms();
         set_state(ctx, i, BMU_STATE_RECONNECTING);
@@ -672,6 +696,7 @@ static void measure_channel(bmu_protection_ctx_t *ctx, int idx, sample_t *s)
 
     if (!ctx->ina_devices[idx].ready) {
         ctx->meas_ok[idx] = false;
+        ctx->ov_count[idx] = 0;
         if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
             ctx->battery_voltages[idx] = 0;
             ctx->battery_currents[idx] = 0;
@@ -684,6 +709,7 @@ static void measure_channel(bmu_protection_ctx_t *ctx, int idx, sample_t *s)
     float v_mv = 0, i_a = 0;
     if (!read_channel(ctx, idx, &v_mv, &i_a)) {
         ctx->meas_ok[idx] = false;
+        ctx->ov_count[idx] = 0;
         bmu_i2c_health_record_failure(&ctx->ina_health[idx]);
         if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
             ctx->battery_voltages[idx] = 0;
@@ -742,6 +768,14 @@ static void measure_channel(bmu_protection_ctx_t *ctx, int idx, sample_t *s)
     } else {
         ctx->meas_ok[idx] = false;
         ESP_LOGW(TAG, "BAT[%d] mutex timeout", idx + 1);
+    }
+
+    /* Surtension : cycles consécutifs, chacun sur une nouvelle conversion */
+    if (!ctx->meas_ok[idx] || v_mv <= BMU_MAX_VOLTAGE_MV) {
+        ctx->ov_count[idx] = 0;
+    } else {
+        if (ctx->ov_count[idx] == 0) ctx->ov_since_ms[idx] = now_ms();
+        if (ctx->ov_count[idx] < UINT8_MAX) ctx->ov_count[idx]++;
     }
 
     s->sampled = true;
@@ -816,15 +850,14 @@ static void detect_stray(bmu_protection_ctx_t *ctx, int idx, const sample_t *s)
 }
 
 /* ── 2. Surcharge parc ───────────────────────────────────────────────
- * Le courant net du bus (somme signée des voies fermées, au moins deux) dépasse
- * ce que porteraient les voies qui resteraient après les coupures par voie de ce
- * cycle : tout s'ouvre. Le verrou de parc n'est posé d'emblée que si la
- * relecture dépasse la capacité du parc entier fermé ; sinon (voies restantes
+ * Le courant net des voies commandées fermées (somme signée, au moins deux)
+ * dépasse ce que porteraient celles qui resteraient après les coupures par voie
+ * de ce cycle : tout s'ouvre. Le verrou de parc n'est posé d'emblée que si la
+ * relecture dépasse la capacité de ces voies ; sinon (voies restantes
  * insuffisantes, ou lecture non confirmée) à la seconde fois en moins de
  * BMU_OVERLOAD_REPEAT_MS. Un courant circulant entre voies relève des règles de
- * voie. Une voie passante hors commande compte dans le courant net (il est sur
- * le bus), mais « tout ouvrir » ne l'ouvre pas ; sans aucune voie commandée
- * fermée, il n'y a rien à ouvrir. */
+ * voie. Une voie passante hors commande n'entre ni dans le courant ni dans la
+ * capacité. */
 typedef struct {
     bool  opened;    /* tout a été ouvert */
     bool  confirmed; /* verrou de parc posé */
@@ -838,19 +871,18 @@ static overload_t check_fleet_overload(bmu_protection_ctx_t *ctx, const sample_t
     if (ctx->fleet_overload) return result;
 
     const float limit_a = BMU_MAX_CURRENT_MA / 1000.0f;
-    uint32_t loaded = 0, stray = 0;
+    uint32_t loaded = 0;
     int count = 0, cuts = 0, worst = -1;
     float sum_a = 0;
     for (int i = 0; i < ctx->nb_ina; i++) {
-        if (!on_bus(ctx, i) || !samples[i].sampled) continue;
+        if (!ctx->closed[i] || !samples[i].sampled) continue;
         loaded |= 1u << i;
         count++;
         sum_a += samples[i].i_a;
-        if (!ctx->closed[i]) stray |= 1u << i;
-        else if (cut_reason(ctx, i, &samples[i], max_mv, true) != BMU_CUT_NONE) cuts++;
+        if (cut_reason(ctx, i, &samples[i], max_mv, true) != BMU_CUT_NONE) cuts++;
         if (worst < 0 || fabs(samples[i].i_a) > fabs(samples[worst].i_a)) worst = i;
     }
-    if (count < 2 || loaded == stray) return result;
+    if (count < 2) return result;
     /* Sans voie restante, rien n'est reporté */
     const int carriers = (cuts > 0 && cuts < count) ? count - cuts : count;
     if (fabs(sum_a) <= carriers * limit_a) return result;
@@ -882,6 +914,7 @@ static overload_t check_fleet_overload(bmu_protection_ctx_t *ctx, const sample_t
         note_cut(ctx, i, reason != BMU_CUT_NONE ? reason : BMU_CUT_FLEET_OVERLOAD);
         force_off(ctx, i);
     }
+    ctx->charge_mask = 0;
     result.opened = true;
     result.net_a = sum_a;
     result.confirmed = fabs(again_a) > count * limit_a;
@@ -893,11 +926,6 @@ static overload_t check_fleet_overload(bmu_protection_ctx_t *ctx, const sample_t
     ctx->overload_worst = (int8_t)worst;
     for (int i = 0; i < ctx->nb_ina; i++) {
         if (!(loaded & (1u << i))) continue;
-        if (stray & (1u << i)) {
-            ESP_LOGE(TAG, "Surcharge parc : BAT[%d] passante hors commande (%.3f A), "
-                     "impossible à ouvrir", i + 1, samples[i].i_a);
-            continue;
-        }
         const bmu_cut_cause_t reason = cut_reason(ctx, i, &samples[i], max_mv, true);
         ESP_LOGW(TAG, "Surcharge parc : BAT[%d] V=%.0fmV I=%.3fA motif=%s",
                  i + 1, samples[i].v_mv, samples[i].i_a, cause_name(reason));
@@ -924,11 +952,39 @@ static overload_t check_fleet_overload(bmu_protection_ctx_t *ctx, const sample_t
     return result;
 }
 
-static bool is_hard_fault(const bmu_protection_ctx_t *ctx, int idx, float v_mv, float i_a,
+/* Courant que la protection ne peut pas interrompre : voie passante hors
+ * commande, ou ouverture confirmée depuis assez longtemps pour que la mesure ne
+ * date plus d'avant. Il ne verrouille jamais en ERROR. */
+static bool current_beyond_reach(const bmu_protection_ctx_t *ctx, int idx)
+{
+    return ctx->stray_current[idx] ||
+           (!ctx->closed[idx] && !ctx->off_unconfirmed[idx] &&
+            now_ms() - ctx->open_since_ms[idx] >= BMU_STRAY_SETTLE_MS);
+}
+
+static bool current_fault(const bmu_protection_ctx_t *ctx, int idx, float i_a,
                           const overload_t *overload)
 {
-    return v_mv > BMU_MAX_VOLTAGE_MV ||
-           (hard_current(ctx, idx, i_a) && !(overload->confirmed && i_a * overload->net_a >= 0));
+    /* Capteur calibré trop court : défaut du capteur, pas du courant */
+    const bool short_scale = ctx->ina_devices[idx].current_lsb * 32767.0f <= overcurrent_a();
+    return (short_scale || !current_beyond_reach(ctx, idx)) && hard_current(ctx, idx, i_a) &&
+           !(overload->confirmed && i_a * overload->net_a >= 0);
+}
+
+/* Défaut verrouillé sur relecture immédiate. */
+static bool is_latching_fault(const bmu_protection_ctx_t *ctx, int idx, float v_mv, float i_a,
+                              const overload_t *overload)
+{
+    return v_mv > BMU_ABS_MAX_VOLTAGE_MV || current_fault(ctx, idx, i_a, overload);
+}
+
+/* Surtension du profil tenue assez de cycles. La durée écarte des cycles
+ * rattrapés en rafale, qui reliraient la même conversion. */
+static bool overvoltage_persisted(const bmu_protection_ctx_t *ctx, int idx)
+{
+    return ctx->ov_count[idx] >= BMU_OVERVOLTAGE_CONFIRM_CYCLES &&
+           now_ms() - ctx->ov_since_ms[idx] >=
+               (int64_t)(BMU_OVERVOLTAGE_CONFIRM_CYCLES - 1) * ctx->task_period_ms;
 }
 
 /* Envoie d'abord tous les ordres OFF du cycle, défauts durs en tête : journal,
@@ -940,7 +996,8 @@ static void open_faulty_channels(bmu_protection_ctx_t *ctx, sample_t *samples, i
         for (int i = 0; i < nb; i++) {
             sample_t *s = &samples[i];
             if (!s->decide || !s->connected || !is_connected_state(ctx->battery_state[i])) continue;
-            const bool hard = is_hard_fault(ctx, i, s->v_mv, s->i_a, overload);
+            const bool hard = s->v_mv > BMU_MAX_VOLTAGE_MV ||
+                              current_fault(ctx, i, s->i_a, overload);
             const bmu_cut_cause_t reason = cut_reason(ctx, i, s, max_mv, true);
             if (pass == 0 ? !hard : (hard || reason == BMU_CUT_NONE)) continue;
             ctx->rint_open[i] = false;
@@ -951,36 +1008,42 @@ static void open_faulty_channels(bmu_protection_ctx_t *ctx, sample_t *samples, i
     }
 }
 
-/* ── 3. Défauts durs, jugés et coupés avant toute coupure réversible ─────
- * Sous surcharge parc confirmée, seule la voie dont le courant est de signe
- * opposé au courant net est tenue pour fautive ; les défauts de tension restent
- * jugés. */
+/* ── 3. Défauts verrouillés, jugés avant toute coupure réversible ───────
+ * Au-dessus de BMU_ABS_MAX_VOLTAGE_MV ou en surintensité dure : relecture
+ * immédiate. Entre la coupure haute du profil et ce plafond : seulement si la
+ * surtension persiste. Sous surcharge parc confirmée, seule la voie dont le
+ * courant est de signe opposé au courant net est tenue pour fautive ; les
+ * défauts de tension restent jugés. */
 static void judge_hard_fault(bmu_protection_ctx_t *ctx, int idx, sample_t *s,
                              const overload_t *overload)
 {
     if (!s->decide || ctx->error_latched[idx]) return;
 
     const float v_mv = s->v_mv, i_a = s->i_a;
-    const auto hard_fault = [&](float v, float i) {
-        return is_hard_fault(ctx, idx, v, i, overload);
-    };
-    if (!hard_fault(v_mv, i_a)) return;
+    const bool latching = is_latching_fault(ctx, idx, v_mv, i_a, overload);
+    const bool persisted = !latching && overvoltage_persisted(ctx, idx);
+    if (!latching && !persisted) return;
 
-    /* Coupure dès la première lecture en défaut dur, puis relecture immédiate :
-     * ERROR (verrouillé, acquittement à l'écran) seulement si elle confirme. La
-     * conversion INA237 en cours (64 × 1,08 ms) date encore d'avant la coupure.
-     * Sur-tension (v > MAX) : une source en sur-tension déversée sur le bus
-     * parallèle est dangereuse (audit C1). */
+    /* La voie est ouverte avant tout verrou. Sur-tension : une source en
+     * sur-tension déversée sur le bus parallèle est dangereuse (audit C1). */
     ctx->rint_open[idx] = false;
     if (!s->cut_sent) {
         note_cut(ctx, idx, v_mv > BMU_MAX_VOLTAGE_MV ? BMU_CUT_OVERVOLTAGE : BMU_CUT_OVERCURRENT);
         force_off(ctx, idx);
     }
+    if (persisted) {
+        ESP_LOGE(TAG, "BAT[%d] ERROR surtension persistante V=%.0fmV", idx + 1, v_mv);
+        latch_error(ctx, idx, BMU_CUT_OVERVOLTAGE);
+        return;
+    }
+    /* La conversion INA237 en cours (64 × 1,08 ms) date encore d'avant la
+     * coupure. ERROR (acquittement à l'écran) seulement si elle confirme. */
     float v2 = 0, i2 = 0;
     const bool read_ok = read_channel(ctx, idx, &v2, &i2);
-    if (read_ok && hard_fault(v2, i2)) {
+    if (read_ok && is_latching_fault(ctx, idx, v2, i2, overload)) {
         ESP_LOGE(TAG, "BAT[%d] ERROR V=%.0fmV I=%.3fA — immediate OFF", idx + 1, v_mv, i_a);
-        latch_error(ctx, idx);
+        latch_error(ctx, idx, v2 > BMU_ABS_MAX_VOLTAGE_MV ? BMU_CUT_OVERVOLTAGE
+                                                          : BMU_CUT_OVERCURRENT);
         return;
     }
     ESP_LOGW(TAG, "BAT[%d] défaut non confirmé V=%.0fmV I=%.3fA — coupée", idx + 1, v_mv, i_a);
@@ -1066,10 +1129,33 @@ static void judge_channel(bmu_protection_ctx_t *ctx, int idx, sample_t *s, float
     s->decide = true;
 }
 
-/* ── 5. Reconnexion automatique ──────────────────────────────────────── */
+/* Confirme par une relecture immédiate les sous-tensions de ce cycle, tous les
+ * ordres OFF partis : une lecture isolée coupe sans exiger le retour. */
+static void confirm_undervoltage(bmu_protection_ctx_t *ctx)
+{
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        float v_mv = 0, i_a = 0;
+        if ((ctx->uv_check_mask & (1u << i)) && read_channel(ctx, i, &v_mv, &i_a) &&
+            v_mv < BMU_MIN_VOLTAGE_MV) {
+            ctx->return_required[i] = true;
+        }
+    }
+    ctx->uv_check_mask = 0;
+}
+
+/* ── 5. Reconnexion automatique ──────────────────────────────────────
+ * Une voie passante hors commande la suspend : seules les voies demandées par
+ * l'opérateur (ON différé, mise en charge du parc) se ferment. */
 static void reconnect(bmu_protection_ctx_t *ctx, const sample_t *samples)
 {
-    const bool empty = bus_is_empty(ctx);
+    if (now_ms() - ctx->charge_ms > BMU_CHARGE_WAIT_MS) ctx->charge_mask = 0;
+
+    const bool forced = any_stray(ctx);
+    const uint32_t requested = (ctx->pending_mask & ctx->explicit_mask) | ctx->charge_mask;
+    if (forced && requested == 0) return;
+
+    const bool empty = no_commanded_channel(ctx);
+    const bool powered = !bus_unpowered(ctx);
     float bus_mv = 0;
     if (empty) {
         /* Tout le bus est tombé : une mesure R_int en cours est sans objet, sa
@@ -1081,19 +1167,20 @@ static void reconnect(bmu_protection_ctx_t *ctx, const sample_t *samples)
             ctx->overload_reclose[i] = true; /* refermeture R_int : non comptée */
         }
         if (bus_waiting(ctx, -1)) return;
-    } else if (bus_estimate(ctx, &bus_mv) != ESP_OK) {
-        return;
     }
+    if (powered && bus_estimate(ctx, &bus_mv) != ESP_OK) return;
+
     uint32_t candidates = 0;
     for (int i = 0; i < ctx->nb_ina; i++) {
         if (!samples[i].decide || channel_ready(ctx, i, 0) != ESP_OK) continue;
+        if (forced && !(requested & (1u << i))) continue;
         if (ctx->nb_switch[i] >= BMU_NB_SWITCH_MAX && !ctx->overload_reclose[i] &&
-            !(ctx->pending_mask & (1u << i))) {
+            !((ctx->pending_mask | ctx->charge_mask) & (1u << i))) {
             latch_locked(ctx, i, false);
             continue;
         }
         /* Jugées une à une sur le bus d'avant toute fermeture de ce cycle */
-        if (!empty && reference_check(ctx, ctx->battery_voltages[i]) != ESP_OK) continue;
+        if (powered && reference_check(ctx, ctx->battery_voltages[i]) != ESP_OK) continue;
         candidates |= 1u << i;
     }
     /* Les voies fermées ensemble tiennent entre elles dans une fenêtre */
@@ -1102,7 +1189,7 @@ static void reconnect(bmu_protection_ctx_t *ctx, const sample_t *samples)
 
     /* Non comptées : refermetures qui suivent une surcharge parc, et celles
      * demandées par l'opérateur ou R_int */
-    uint32_t uncounted = ctx->pending_mask;
+    uint32_t uncounted = ctx->pending_mask | ctx->charge_mask;
     for (int i = 0; i < ctx->nb_ina; i++) {
         if (ctx->overload_reclose[i]) uncounted |= 1u << i;
     }
@@ -1122,6 +1209,7 @@ esp_err_t bmu_protection_all_off(bmu_protection_ctx_t *ctx)
         if (ctx->tca_devices[t].dev == NULL) continue;
         const esp_err_t ret = bmu_tca9535_all_off(&ctx->tca_devices[t]);
         if (ret != ESP_OK) result = ret;
+        ctx->charge_mask = 0;
         for (int i = 4 * t; i < 4 * t + 4; i++) {
             if (ret != ESP_OK) {
                 if (ctx->closed[i]) ctx->off_unconfirmed[i] = true;
@@ -1169,6 +1257,8 @@ esp_err_t bmu_protection_ack_error(bmu_protection_ctx_t *ctx, int idx)
     if (!ctx->error_latched[idx] || !cause_gone(ctx, idx)) return ESP_ERR_INVALID_STATE;
 
     ctx->error_latched[idx] = false;
+    ctx->error_cause[idx] = BMU_CUT_NONE;
+    ctx->ov_count[idx] = 0;
     ctx->store_dirty = true;
     set_state(ctx, idx, BMU_STATE_DISCONNECTED);
     led(ctx, idx, true, false);
@@ -1200,6 +1290,9 @@ void bmu_protection_channel_changed(bmu_protection_ctx_t *ctx, int idx)
     note_cut(ctx, idx, BMU_CUT_SENSOR);
     force_off(ctx, idx);
     ctx->return_required[idx] = false; /* la batterie a pu changer */
+    ctx->uv_check_mask &= ~(1u << idx);
+    ctx->charge_mask &= ~(1u << idx);
+    ctx->ov_count[idx] = 0;
     set_stray(ctx, idx, false);
     const bool taken = xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE;
     ctx->battery_state[idx] = latched_or(ctx, idx, BMU_STATE_DISCONNECTED);
@@ -1347,11 +1440,51 @@ esp_err_t bmu_protection_get_switch_count(bmu_protection_ctx_t *ctx, int idx,
     return ESP_OK;
 }
 
+/* ── Mise en charge du parc ────────────────────────────────────────── */
+esp_err_t bmu_protection_charge_fleet(bmu_protection_ctx_t *ctx, int *count)
+{
+    *count = 0;
+    if (ctx->fleet_overload) return ESP_ERR_NOT_ALLOWED;
+    if (!ctx->store_ok || !bmu_protection_topology_ok(ctx)) return ESP_ERR_INVALID_STATE;
+
+    for (int i = 0; i < ctx->nb_ina; i++) {
+        if (!ctx->return_required[i] || ctx->error_latched[i] || ctx->locked[i] ||
+            ctx->operator_off[i] || ctx->nb_switch[i] > BMU_NB_SWITCH_MAX ||
+            ctx->close_fail[i] >= BMU_CLOSE_FAIL_MAX || !may_switch_on(ctx, i) ||
+            !ctx->meas_ok[i]) {
+            continue;
+        }
+        const float v_mv = ctx->battery_voltages[i];
+        if (v_mv < BMU_MIN_VOLTAGE_MV || v_mv >= BMU_RETURN_VOLTAGE_MV) continue;
+        ctx->return_required[i] = false;
+        ctx->charge_mask |= 1u << i;
+        (*count)++;
+    }
+    if (*count == 0) return ESP_ERR_NOT_FOUND;
+    ctx->charge_ms = now_ms();
+    ESP_LOGW(TAG, "Mise en charge du parc : %d voie(s)", *count);
+    return ESP_OK;
+}
+
+bool bmu_protection_get_count(bmu_protection_ctx_t *ctx, uint32_t ticket, int *count)
+{
+    bool done = false;
+    if (ticket != 0 && xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (ctx->results[ticket % BMU_CMD_RESULTS].ticket == ticket) {
+            *count = ctx->results[ticket % BMU_CMD_RESULTS].count;
+            done = true;
+        }
+        xSemaphoreGive(ctx->state_mutex);
+    }
+    return done;
+}
+
 static void store_result(bmu_protection_ctx_t *ctx, uint32_t ticket, esp_err_t result)
 {
     if (ticket != 0 && xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         ctx->results[ticket % BMU_CMD_RESULTS].ticket = ticket;
         ctx->results[ticket % BMU_CMD_RESULTS].result = result;
+        ctx->results[ticket % BMU_CMD_RESULTS].count = ctx->command_count;
         xSemaphoreGive(ctx->state_mutex);
     }
 }
@@ -1366,6 +1499,7 @@ static void drop_pending(bmu_protection_ctx_t *ctx, int idx, esp_err_t result)
     store_result(ctx, ctx->pending_ticket[idx], result);
     ctx->pending_ticket[idx] = 0;
     ctx->pending_mask &= ~(1u << idx);
+    ctx->explicit_mask &= ~(1u << idx);
 }
 
 /* ── ON / OFF demandé par l'opérateur (écran, BLE) ─────────────────── */
@@ -1376,6 +1510,7 @@ esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int idx, bool on)
     if (!on) {
         ctx->rint_open[idx] = false;
         ctx->rint_rejoin &= ~(1u << idx);
+        ctx->charge_mask &= ~(1u << idx);
         if (ctx->pending_mask & (1u << idx)) {
             drop_pending(ctx, idx, ESP_ERR_INVALID_STATE); /* annulé */
         }
@@ -1396,16 +1531,17 @@ esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int idx, bool on)
     esp_err_t ret = channel_ready(ctx, idx, CLOSE_IGNORE_OPERATOR_OFF | CLOSE_IGNORE_RETURN);
     if (ret == ESP_ERR_NOT_FINISHED) {
         ret = ESP_ERR_INVALID_STATE; /* son propre délai */
-    } else if (ret == ESP_OK && !bus_is_empty(ctx)) {
+    } else if (ret == ESP_OK) {
         ret = reference_check(ctx, ctx->battery_voltages[idx]);
     }
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "BAT[%d] ON refusé (%s)", idx + 1, esp_err_to_name(ret));
         return ret;
     }
-    /* Bus ouvert : la voie ne se ferme pas seule. L'arrêt est levé et la
-     * reconnexion ferme le groupe en fin de cycle, qui rend le résultat. */
-    if (bus_is_empty(ctx)) {
+    /* Aucune voie commandée fermée : la voie ne se ferme pas seule. L'arrêt est
+     * levé et la reconnexion ferme le groupe en fin de cycle, qui rend le
+     * résultat. */
+    if (no_commanded_channel(ctx)) {
         if (ctx->operator_off[idx]) {
             ctx->operator_off[idx] = false; /* mémorisé arrêté jusqu'à la fermeture */
             ctx->pending_was_off |= 1u << idx;
@@ -1415,6 +1551,7 @@ esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int idx, bool on)
             ctx->pending_was_return |= 1u << idx;
         }
         ctx->pending_mask |= 1u << idx;
+        ctx->explicit_mask |= 1u << idx;
         ctx->pending_since_ms[idx] = now_ms();
         ctx->deferred = (int8_t)idx;
         return ESP_ERR_NOT_FINISHED;
@@ -1434,6 +1571,7 @@ static esp_err_t rint_open_channel(bmu_protection_ctx_t *ctx, int idx)
 {
     if (!ctx->store_ok || !may_switch_on(ctx, idx) || !bmu_protection_topology_ok(ctx) ||
         !ctx->meas_ok[idx] || ctx->off_unconfirmed[idx] ||
+        any_stray(ctx) || /* la voie ne pourrait pas être refermée */
         !is_live(ctx, idx, bmu_protection_get_state(ctx, idx))) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -1477,11 +1615,19 @@ static esp_err_t rint_close_channel(bmu_protection_ctx_t *ctx, int idx)
         /* Rendue à la reconnexion quand le bus est tombé : fin normale */
         if (!(ctx->rint_rejoin & (1u << idx))) return ESP_ERR_INVALID_STATE;
         if (is_live(ctx, idx, ctx->battery_state[idx])) return ESP_OK;
+        if (any_stray(ctx)) return ESP_ERR_INVALID_STATE;
         const esp_err_t ready = channel_ready(ctx, idx, 0);
         return (ready == ESP_OK || ready == ESP_ERR_NOT_FINISHED) ? BMU_ERR_JOINS_GROUP : ready;
     }
 
-    if (bus_is_empty(ctx)) { /* comme un ON manuel : jamais seule */
+    /* Voie passante apparue pendant la mesure : pas de refermeture automatique */
+    if (any_stray(ctx)) {
+        ctx->rint_open[idx] = false;
+        ctx->overload_reclose[idx] = true;
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (no_commanded_channel(ctx)) { /* comme un ON manuel : jamais seule */
         const esp_err_t ready = channel_ready(ctx, idx, CLOSE_AFTER_RINT);
         if (ready == ESP_ERR_NOT_FINISHED) return ready; /* son propre délai */
         ctx->rint_open[idx] = false;
@@ -1570,6 +1716,7 @@ static esp_err_t execute_channel_cmd(bmu_protection_ctx_t *ctx, const bmu_cmd_t 
     if (cmd->type == CMD_UNLOCK_ALL) return bmu_protection_unlock_all(ctx);
     if (cmd->type == CMD_RESET_STORE) return bmu_protection_reset_store(ctx);
     if (cmd->type == CMD_ACK_OVERLOAD) return bmu_protection_ack_overload(ctx);
+    if (cmd->type == CMD_CHARGE_FLEET) return bmu_protection_charge_fleet(ctx, &ctx->command_count);
 
     const int idx = cmd->payload.web_switch.battery_idx;
     if (idx >= ctx->nb_ina) return ESP_ERR_INVALID_ARG;
@@ -1614,6 +1761,8 @@ esp_err_t bmu_protection_update_topology(bmu_protection_ctx_t *ctx,
         ctx->return_required[i] = false;
         ctx->stray_current[i] = false;
         ctx->stray_count[i] = 0;
+        ctx->charge_mask &= ~(1u << i);
+        ctx->ov_count[i] = 0;
         if (!ctx->locked[i]) ctx->nb_switch[i] = 0;
     }
 
@@ -1713,8 +1862,10 @@ static void resolve_pending(bmu_protection_ctx_t *ctx)
 
         esp_err_t result = ESP_FAIL;
         if (!(ctx->failed_mask & bit)) {
-            result = channel_ready(ctx, i, 0);
-            if (result == ESP_OK && !bus_is_empty(ctx)) {
+            /* Une refermeture R_int différée ne passe pas une voie passante */
+            result = any_stray(ctx) && !(ctx->explicit_mask & bit)
+                         ? ESP_ERR_INVALID_STATE : channel_ready(ctx, i, 0);
+            if (result == ESP_OK) {
                 result = reference_check(ctx, ctx->battery_voltages[i]);
             }
             if (result == ESP_OK) {
@@ -1738,6 +1889,7 @@ void bmu_protection_process_commands(bmu_protection_ctx_t *ctx) {
     while (xQueueReceive(ctx->queues.q_cmd, &cmd, 0) == pdTRUE) {
         esp_err_t result = ESP_OK;
         ctx->deferred = -1;
+        ctx->command_count = 0;
         switch (cmd.type) {
         case CMD_TOPOLOGY_CHANGED:
             ESP_LOGI(TAG, "CMD topology nb_ina=%d nb_tca=%d",
@@ -1768,6 +1920,7 @@ void bmu_protection_process_commands(bmu_protection_ctx_t *ctx) {
             store_result(ctx, cmd.ticket, result);
         }
     }
+    ctx->command_count = 0;
 }
 
 void bmu_protection_run_cycle(bmu_protection_ctx_t *ctx)
@@ -1794,6 +1947,7 @@ void bmu_protection_run_cycle(bmu_protection_ctx_t *ctx)
     /* Aucune attente entre deux coupures ; une seule avant de refermer */
     if (ctx->cut_done) vTaskDelay(pdMS_TO_TICKS(5));
     ctx->cut_done = false;
+    confirm_undervoltage(ctx);
     if (!overload.opened) reconnect(ctx, samples);
     resolve_pending(ctx);
 

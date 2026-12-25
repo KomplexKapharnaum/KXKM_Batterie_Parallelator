@@ -55,7 +55,13 @@ and NimBLE have their own tasks. The task watchdog (15 s) panics and reboots.
 ## Protection
 
 - States: CONNECTED, DISCONNECTED, RECONNECTING, ERROR, LOCKED.
-- ERROR is latched and acknowledged on the screen only.
+- ERROR is latched and acknowledged on the screen only. The reason of the
+  latch is kept in RAM and shown in the channel detail (unknown after a reboot).
+- Overvoltage: a channel is cut on the first reading above the profile high cut.
+  It latches ERROR only if the overvoltage is read on
+  `CONFIG_BMU_OVERVOLTAGE_CONFIRM_CYCLES` (5, about 1 s) consecutive cycles;
+  otherwise it is an ordinary cut with the usual reconnect delay. Above
+  30,000 mV, ERROR on an immediate re-read, whatever the profile.
 - LOCKED after `CONFIG_BMU_NB_SWITCH_MAX` cuts; the counter is cleared after
   `CONFIG_BMU_SWITCH_COUNT_RESET_S` of stable connection.
 - Fleet overload keeps everything open until acknowledged on the screen.
@@ -69,7 +75,8 @@ and NimBLE have their own tasks. The task watchdog (15 s) panics and reboots.
   | Li-ion 7S (default) | 29,400 mV | 24,000 mV | 25,200 mV |
   | LiFePO4 8S | 29,200 mV | 24,000 mV | 25,600 mV |
 
-- A channel the protection cut for undervoltage reconnects **automatically**
+- A channel the protection cut for undervoltage (confirmed by an immediate
+  re-read; a single low reading cuts without this) reconnects **automatically**
   only once its open-circuit voltage reaches the return threshold. A manual ON
   (screen or paired BLE) closes it between the low cut and the return
   threshold, to charge it, and lifts that requirement; every other closing
@@ -77,16 +84,28 @@ and NimBLE have their own tasks. The task watchdog (15 s) panics and reboots.
   requirement is not persisted: after a reboot, a sensor change or a topology
   change, a channel above the low cut closes normally. Reconnections still
   count towards LOCKED.
+- "Mise en charge du parc" (screen, or BLE 0x0031 action 4): lifts the return
+  requirement of every channel between the low cut and the return threshold,
+  and the same cycle closes the largest compatible group. Latches, operator OFF,
+  the 500 mV window and the reconnect delay still apply. The closings are not
+  counted. A channel not closed at once stays without the requirement.
 - The cause of the last cut is kept per channel in RAM, published in the
-  snapshot, and shown in the channel detail of a latched ERROR when the current
-  measurement is in range (not persisted).
+  snapshot (not persisted).
 - Forced or stuck channel: opening commanded and confirmed, yet more than
   `CONFIG_BMU_STRAY_CURRENT_MA` (500 mA) for `CONFIG_BMU_STRAY_CONFIRM_CYCLES`
-  (5) cycles, released below `CONFIG_BMU_STRAY_RELEASE_MA` (250 mA). Alert only
-  (screen banner, log, bit 2 of the flags of BLE 0x003B, present when
-  `CONFIG_BMU_BLE_SOH_ENABLED`): no cut, no latch. The channel counts as on the
-  bus for the voltage window and in the fleet net current, which opening all
-  channels cannot interrupt.
+  (5) cycles, released below `CONFIG_BMU_STRAY_RELEASE_MA` (250 mA). Alert
+  (screen banner and channel detail, log, bit 2 of the flags of BLE 0x003B,
+  present when `CONFIG_BMU_BLE_SOH_ENABLED`), and while any channel is in this
+  state:
+  - nothing closes automatically (reconnection, group closing, R_int reclosing;
+    R_int measurements are refused). A manual ON and "mise en charge du parc"
+    are still accepted, under the usual conditions;
+  - fleet overload is judged on the commanded closed channels only; the stray
+    channel adds neither current nor capacity;
+  - no commanded channel is cut because of it.
+  A channel commanded open for more than 500 ms never latches ERROR on its
+  current (its voltage is still judged). The stray voltage is the bus reference
+  only when no commanded channel is closed.
 - There is no balancer. R_int is measured on demand only (screen or BLE).
 - Screen, BLE and R_int never drive a MOSFET: they go through
   `bmu_protection_request()`.
@@ -145,7 +164,10 @@ partitions of `partitions.csv` are no longer used; the table is unchanged.
   never limited. R_int requests: one per `CONFIG_BMU_BLE_RINT_MIN_INTERVAL_S`
   overall.
 - 0x0031 cannot acknowledge an ERROR or a fleet overload (screen only). Action 0
-  also reintegrates a channel set aside after failed closings.
+  also reintegrates a channel set aside after failed closings. Action 4 is
+  "mise en charge du parc": the channel byte is ignored, it is rate limited like
+  an ON, and byte 1 of the 0x0033 status carries the number of channels
+  concerned (result 0), 0 when refused (result 2: fleet overload, 3: other).
 - Threshold writes (0x0032) are refused: thresholds are compile-time.
 - The WiFi (0x0034, 0x0035), MQTT (0x0037) and IP (0x0023) characteristics
   stay in the GATT table so the handles do not move: reads return a neutral
@@ -176,7 +198,8 @@ partitions of `partitions.csv` are no longer used; the table is unchanged.
 - Channel detail: state, cause, and one action when relevant (Acquitter,
   Deverrouiller, Reintegrer), confirmed, with the refusal shown.
 - Config tab, "SECURITE" section: acknowledge fleet overload, unlock all, reset
-  latch store, confirm removed board, pair a device, forget all devices.
+  latch store, confirm removed board, mise en charge du parc, pair a device,
+  forget all devices.
 - Screen/channel rules: `bmu_display/include/bmu_ui_logic.h`. Labels have no
   accents (built-in LVGL font).
 
@@ -189,7 +212,10 @@ partitions of `partitions.csv` are no longer used; the table is unchanged.
 - The hardware forced-on jumper (J3, `/MANUAL_SW`, closes the four channels of
   a board) bypasses the firmware. The firmware cannot read it nor open those
   channels; it only reports them, and only when current flows: below the
-  detection threshold a forced or stuck channel is invisible.
+  detection threshold a forced or stuck channel is invisible. **No alert does
+  not prove the jumper is absent**: a channel the firmware commands closed
+  cannot be told apart from a forced one, and a forced channel carrying little
+  current is not seen. The alert also drops if its sensor stops answering.
 - A channel waiting for its return threshold stays open until its pack voltage
   rises by itself, the pack is charged, or an operator switches it ON.
 

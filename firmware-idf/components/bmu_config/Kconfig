@@ -110,6 +110,16 @@ menu "BMU Protection Config"
         range 1 50
         default 5
 
+    config BMU_OVERVOLTAGE_CONFIRM_CYCLES
+        int "Surtension : cycles consecutifs avant ERROR"
+        range 2 50
+        default 5
+        help
+            La voie est coupee des la premiere mesure au-dessus de la coupure
+            haute du profil. ERROR n'est verrouille que si la surtension est
+            lue sur ce nombre de cycles de protection consecutifs (5 cycles de
+            200 ms : environ 1 s). Au-dessus de 30000 mV, ERROR immediat.
+
     config BMU_LOOP_PERIOD_MS
         int "Periode boucle protection (ms)"
         default 500

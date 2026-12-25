@@ -193,7 +193,7 @@ static void ina237_write_default_alerts(const bmu_ina237_t *ctx)
         ret = ina237_write_reg16_retry(ctx->dev, INA237_REG_BUVL, buvl);
     }
     if (ret == ESP_OK) {
-        ESP_LOGI(TAG, "[0x%02X] Alertes bus: BOVL=30000 mV (reg=%u) BUVL=24000 mV (reg=%u)",
+        ESP_LOGI(TAG, "[0x%02X] Seuils ALERT ecrits, non lus par la protection: BOVL=30000 mV (reg=%u) BUVL=24000 mV (reg=%u)",
                  ctx->addr, bovl, buvl);
     } else {
         ESP_LOGW(TAG, "[0x%02X] Echec config alertes tension (non fatal)", ctx->addr);

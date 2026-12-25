@@ -21,6 +21,7 @@ static const char *TAG = "UI_SEC";
 typedef struct {
     bool                  used;
     bool                  pending_shown;
+    bool                  counted; /**< Le résultat porte un nombre de voies */
     uint32_t              ticket;
     int64_t               posted_ms;
     bmu_protection_ctx_t *prot;
@@ -57,6 +58,11 @@ void bmu_ui_read_channel(bmu_protection_ctx_t *prot, int idx, ui_channel_t *out)
     out->i_in_range = fabsf(i_a) * 1000.0f <= BMU_MAX_CURRENT_MA;
     out->waiting_return = prot->return_required[idx] && v_mv < BMU_RETURN_VOLTAGE_MV;
     out->last_cut = prot->cut_cause[idx];
+    out->error_cause = prot->error_cause[idx];
+    out->stray = prot->stray_current[idx];
+    for (int i = 0; i < prot->nb_ina && i < BMU_MAX_BATTERIES; i++) {
+        if (prot->stray_current[i]) out->auto_suspended = true;
+    }
 }
 
 static void read_fleet(bmu_protection_ctx_t *prot, ui_fleet_t *out)
@@ -128,6 +134,7 @@ static const char *result_text(esp_err_t ret)
     case ESP_ERR_NOT_ALLOWED:   return "Refuse : verrou actif";
     case ESP_ERR_INVALID_STATE: return "Refuse : cause presente ou sans objet";
     case ESP_ERR_NOT_FINISHED:  return "En attente du groupe";
+    case ESP_ERR_NOT_FOUND:     return "Refuse : aucune voie concernee";
     case ESP_ERR_TIMEOUT:       return "Pas de reponse de la protection";
     default:                    return esp_err_to_name(ret);
     }
@@ -155,6 +162,7 @@ void bmu_ui_request(bmu_protection_ctx_t *prot, bmu_cmd_type_t type, int idx, bo
     slot->ticket = ticket;
     slot->posted_ms = esp_timer_get_time() / 1000;
     slot->prot = prot;
+    slot->counted = type == CMD_CHARGE_FLEET;
     snprintf(slot->title, sizeof(slot->title), "%s", title);
 }
 
@@ -177,10 +185,19 @@ static void poll_requests(void)
             }
         }
         switch (ui_request_step(done, deferred, now - r.posted_ms, r.pending_shown)) {
-        case UI_REQ_SHOW_RESULT:
-            bmu_ui_message(r.title, result_text(result));
+        case UI_REQ_SHOW_RESULT: {
+            char text[48];
+            int count = 0;
+            if (r.counted && result == ESP_OK &&
+                bmu_protection_get_count(r.prot, r.ticket, &count)) {
+                ui_charge_done_text(count, text, sizeof(text));
+                bmu_ui_message(r.title, text);
+            } else {
+                bmu_ui_message(r.title, result_text(result));
+            }
             r.used = false;
             break;
+        }
         case UI_REQ_SHOW_PENDING:
             bmu_ui_message(r.title, result_text(ESP_ERR_NOT_FINISHED));
             r.pending_shown = true;
@@ -207,6 +224,7 @@ enum sec_action {
     SEC_BOARD_REMOVED,
     SEC_PAIRING,
     SEC_FORGET,
+    SEC_CHARGE_FLEET,
 };
 
 static void do_ack_overload(int)
@@ -222,6 +240,11 @@ static void do_unlock_all(int)
 static void do_reset_store(int)
 {
     bmu_ui_request(s_ctx->prot, CMD_RESET_STORE, 0, false, "Memoire des verrous");
+}
+
+static void do_charge_fleet(int)
+{
+    bmu_ui_request(s_ctx->prot, CMD_CHARGE_FLEET, 0, true, "Mise en charge");
 }
 
 static void do_board_removed(int idx)
@@ -271,6 +294,11 @@ static void sec_button_cb(lv_event_t *e)
     case SEC_UNLOCK_ALL:
         bmu_ui_confirm("Levee des verrous", "Deverrouiller toutes les voies LOCKED ?",
                        do_unlock_all, 0);
+        break;
+    case SEC_CHARGE_FLEET:
+        bmu_ui_confirm("Mise en charge",
+                       "Fermer les voies sous le seuil de retour\npour les recharger ?",
+                       do_charge_fleet, 0);
         break;
     case SEC_RESET_STORE:
         bmu_ui_confirm("Memoire des verrous",
@@ -329,6 +357,7 @@ void bmu_ui_security_create(lv_obj_t *parent, bmu_ui_ctx_t *ctx)
     add_button(parent, "Lever tous les verrous", SEC_UNLOCK_ALL);
     add_button(parent, "Reinitialiser les verrous", SEC_RESET_STORE);
     add_button(parent, "Confirmer carte retiree", SEC_BOARD_REMOVED);
+    add_button(parent, "Mise en charge du parc", SEC_CHARGE_FLEET);
 #if CONFIG_BMU_BLE_ENABLED
     add_button(parent, LV_SYMBOL_BLUETOOTH " Appairer un appareil", SEC_PAIRING);
     add_button(parent, "Oublier tous les appareils", SEC_FORGET);

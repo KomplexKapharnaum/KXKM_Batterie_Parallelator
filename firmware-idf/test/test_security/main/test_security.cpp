@@ -165,8 +165,9 @@ static void test_switch_off_always_passes_unknown_link_cannot_close(void)
 static void test_reset_actions_allowed(void)
 {
     const bmu_cmd_type_t expected[] = { CMD_RESET, CMD_UNLOCK_ALL,
-                                        CMD_CONFIRM_BOARD_REMOVED, CMD_RESET_STORE };
-    for (int a = 0; a < 4; a++) {
+                                        CMD_CONFIRM_BOARD_REMOVED, CMD_RESET_STORE,
+                                        CMD_CHARGE_FLEET };
+    for (int a = 0; a < 5; a++) {
         bmu_cmd_type_t cmd = CMD_ACK_ERROR;
         TEST_ASSERT_TRUE(ble_reset_action((uint8_t)a, &cmd));
         TEST_ASSERT_EQUAL_INT(expected[a], cmd);
@@ -178,7 +179,7 @@ static void test_reset_never_acknowledges(void)
     for (int a = 0; a < 256; a++) {
         bmu_cmd_type_t cmd = CMD_RESET;
         const bool ok = ble_reset_action((uint8_t)a, &cmd);
-        TEST_ASSERT_EQUAL(a < 4, ok);
+        TEST_ASSERT_EQUAL(a < 5, ok);
         TEST_ASSERT_NOT_EQUAL(CMD_ACK_ERROR, cmd);
         TEST_ASSERT_NOT_EQUAL(CMD_ACK_OVERLOAD, cmd);
     }

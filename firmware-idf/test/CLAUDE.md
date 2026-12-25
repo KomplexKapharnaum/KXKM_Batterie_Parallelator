@@ -26,7 +26,7 @@ is checked on every build (values in the `Makefile`).
 
 | Suite | Cases | Compiles (production) | Subject |
 |-------|:-----:|-----------------------|---------|
-| `test_overcurrent` | 222 | `bmu_i2c`, `bmu_climate`, `bmu_rint.cpp`, `bmu_ina237`, `bmu_tca9535`, `bmu_battery_manager`, `bmu_i2c_hotplug`, `bmu_protection_store`, `bmu_protection` | protection, drivers, hotplug, R_int sequence |
+| `test_overcurrent` | 244 | `bmu_i2c`, `bmu_climate`, `bmu_rint.cpp`, `bmu_ina237`, `bmu_tca9535`, `bmu_battery_manager`, `bmu_i2c_hotplug`, `bmu_protection_store`, `bmu_protection` | protection, drivers, hotplug, R_int sequence |
 | `test_security` | 45 | `bmu_ble_logic.h`, `bmu_ui_logic.h` | BLE pairing rules, screen state/action rules |
 | `test_soh_features` | 18 | `bmu_soh_window.h` | SOH model inputs against the training scripts |
 | `test_health_score` | 9 | `bmu_i2c.cpp` | device health score |

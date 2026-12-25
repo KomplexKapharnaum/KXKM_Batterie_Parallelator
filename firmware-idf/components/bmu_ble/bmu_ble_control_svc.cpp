@@ -238,7 +238,9 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     case CTRL_CHR_RESET: {
         /* [voie] : remise à zéro de la voie (lève LOCKED, jamais ERROR).
          * [voie, action] : 1 = lever tous les LOCKED, 2 = carte de la voie
-         * retirée, 3 = réinitialiser les verrous perdus. */
+         * retirée, 3 = réinitialiser les verrous perdus, 4 = mise en charge du
+         * parc (voie ignorée ; le statut porte le nombre de voies concernées à
+         * la place de l'index). */
         if (read_write_payload(ctxt, buf, sizeof(buf), &len) != 0 || len < 1 || len > 2) {
             ESP_LOGW(TAG, "Reset: payload invalide (len=%d)", len);
             return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
@@ -254,6 +256,24 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         if (!ble_reset_action(action, &cmd) || (per_channel && battery_idx >= nb_ina)) {
             ESP_LOGW(TAG, "Reset: index %d ou action %d invalide", battery_idx, action);
             s_last_status.result = 1;
+            notify_status();
+            return 0;
+        }
+
+        if (cmd == CMD_CHARGE_FLEET) {
+            uint32_t ticket = 0;
+            int count = 0;
+            esp_err_t ret = ESP_FAIL;
+            /* Ferme des voies : même limite de débit qu'un ON */
+            if (bmu_ble_switch_rate_ok(conn_handle, true)) {
+                ret = bmu_protection_post(prot, cmd, 0, true, &ticket);
+                if (ret == ESP_OK) ret = bmu_protection_wait(prot, ticket, CTRL_CMD_TIMEOUT_MS);
+                if (ret == ESP_OK) bmu_protection_get_count(prot, ticket, &count);
+            }
+            s_last_status.battery_idx = (uint8_t)count;
+            s_last_status.result = (ret == ESP_OK) ? 0 : (ret == ESP_ERR_NOT_ALLOWED) ? 2 : 3;
+            ESP_LOGI(TAG, "Mise en charge du parc -> %s (%d voies)",
+                     ret == ESP_OK ? "OK" : esp_err_to_name(ret), count);
             notify_status();
             return 0;
         }

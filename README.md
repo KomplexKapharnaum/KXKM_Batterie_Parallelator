@@ -112,8 +112,12 @@ One TCA9535 and four INA237 per board.
   open-circuit voltage reaches the return threshold. A manual ON closes it
   below that threshold (above the low cut) to charge it.
 - Out of range or over 10 A: the channel opens and may reconnect.
-- Over 14 A or over-voltage, confirmed by a second reading: ERROR, latched
-  until acknowledged on the screen.
+- Over 14 A confirmed by a second reading, over-voltage above the profile
+  cut-off lasting about 1 s, or any reading above 30 V: ERROR, latched until
+  acknowledged on the screen. A shorter over-voltage only opens the channel.
+- A channel conducting while commanded open (hardware forced mode or a
+  stuck MOSFET) raises an alert and suspends automatic closures; it is never
+  latched on its current, since the firmware cannot open it.
 - More than 5 reconnections: LOCKED, lifted from the screen or over BLE.
 - Net bus current beyond what the closed channels can carry: all open; a
   single fleet latch may follow, acknowledged on the screen.

@@ -31,6 +31,9 @@ typedef struct {
     bool  i_in_range;
     bool  waiting_return;  /**< Coupée pour sous-tension, sous le seuil de retour */
     bmu_cut_cause_t last_cut; /**< Cause de la dernière coupure, en RAM */
+    bmu_cut_cause_t error_cause; /**< Motif du verrou ERROR, en RAM */
+    bool  stray;           /**< Passante hors commande */
+    bool  auto_suspended;  /**< Une voie passante : aucune fermeture automatique */
 } ui_channel_t;
 
 typedef enum {
@@ -74,15 +77,19 @@ static inline ui_channel_view_t ui_channel_view(const ui_channel_t *c)
                         : !c->i_in_range ? "Courant hors plage" : 0;
 
     if (c->error_latched || c->state == BMU_STATE_ERROR) {
-        /* La cause n'est pas persistée : inconnue après un redémarrage */
-        const char *cut = ui_cut_cause_text(c->last_cut);
-        v.etat = "ERREUR";
-        v.cause = measure ? measure : cut ? cut : "Defaut verrouille, cause non memorisee";
+        /* Motif du verrou, pas persisté : inconnu après un redémarrage */
+        const char *cut = ui_cut_cause_text(c->error_cause);
+        v.etat = c->stray ? "ERR PASSANTE" : "ERREUR";
+        v.cause = cut ? cut : measure ? measure : "Defaut verrouille, cause non memorisee";
         v.action = UI_ACTION_ACK;
     } else if (c->locked || c->state == BMU_STATE_LOCKED) {
-        v.etat = "VERROUILLEE";
+        v.etat = c->stray ? "VERR PASSANTE" : "VERROUILLEE";
         v.cause = measure ? measure : "Trop de coupures";
         v.action = UI_ACTION_UNLOCK;
+    } else if (c->stray) {
+        v.etat = "PASSANTE";
+        v.cause = "Hors commande : marche forcee ou MOSFET";
+        if (c->close_blocked) v.action = UI_ACTION_REINTEGRATE;
     } else if (c->close_blocked) {
         v.etat = "ECARTEE";
         v.cause = "Fermetures non confirmees";
@@ -107,6 +114,8 @@ static inline ui_channel_view_t ui_channel_view(const ui_channel_t *c)
         v.cause = "Surcharge parc";
     } else if (measure) {
         v.cause = measure;
+    } else if (c->auto_suspended) {
+        v.cause = "Auto suspendue : voie passante";
     } else if (c->waiting_return) {
         v.cause = "Attente recharge (seuil de retour)";
     }
@@ -114,6 +123,12 @@ static inline ui_channel_view_t ui_channel_view(const ui_channel_t *c)
     /* Peut-être passante : passe avant toute autre cause */
     if (c->off_unconfirmed) v.cause = "Ouverture non confirmee";
     return v;
+}
+
+/** Compte rendu d'une mise en charge du parc acceptée. */
+static inline void ui_charge_done_text(int count, char *buf, size_t len)
+{
+    snprintf(buf, len, "Voies concernees : %d", count);
 }
 
 static inline const char *ui_action_label(ui_action_t a)

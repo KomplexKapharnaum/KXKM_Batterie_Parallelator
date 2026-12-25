@@ -286,9 +286,10 @@ void test_c_screen_shows_the_recorded_cause(void)
     c.state = BMU_STATE_ERROR;
     c.error_latched = true;
     TEST_ASSERT_EQUAL_STRING("Defaut verrouille, cause non memorisee", ui_channel_view(&c).cause);
-    c.last_cut = BMU_CUT_OVERVOLTAGE;
+    c.last_cut = BMU_CUT_UNDERVOLTAGE; /* coupure antérieure sans rapport */
+    c.error_cause = BMU_CUT_OVERVOLTAGE;
     TEST_ASSERT_EQUAL_STRING("Coupee : surtension", ui_channel_view(&c).cause);
-    c.last_cut = BMU_CUT_OVERCURRENT;
+    c.error_cause = BMU_CUT_OVERCURRENT;
     TEST_ASSERT_EQUAL_STRING("Coupee : surintensite", ui_channel_view(&c).cause);
 }
 
@@ -535,7 +536,8 @@ void test_m_unconfirmed_off_is_not_a_stray(void)
     TEST_ASSERT_FALSE(prot.stray_current[0]);
 }
 
-/* Alerte seule : ni coupure, ni verrou, ni blocage des autres fermetures. */
+/* L'alerte seule ne coupe ni ne verrouille rien, mais suspend les fermetures
+ * automatiques. */
 void test_m_detection_alone_changes_nothing(void)
 {
     boot_all_closed();
@@ -557,7 +559,7 @@ void test_m_detection_alone_changes_nothing(void)
     set_v(1, 27.0);
     later();
     ticks(2);
-    expect_channel(1, BMU_STATE_CONNECTED, true);
+    expect_channel(1, BMU_STATE_DISCONNECTED, false);
 }
 
 /* La voie passante est sur le bus : elle en donne la tension. */
@@ -573,6 +575,9 @@ void test_m_stray_counts_on_the_bus(void)
     TEST_ASSERT_NOT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 1, true));
     set_v(1, 27.3);
     ticks(2);
+    TEST_ASSERT_FALSE_MESSAGE(mosfet_on(1), "fermeture automatique");
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FINISHED, bmu_protection_web_switch(&prot, 1, true));
+    tick();
     TEST_ASSERT_TRUE(mosfet_on(1));
 }
 
@@ -603,8 +608,9 @@ void test_m_stray_needs_a_sensor_and_a_board(void)
     TEST_ASSERT_FALSE(prot.stray_current[4]);
 }
 
-/* Trois voies, la troisième forcée à 13 A : son courant est sur le bus. */
-void test_m_stray_current_counts_in_the_net_current(void)
+/* Trois voies, la troisième forcée à 13 A : ni son courant ni sa capacité ne
+ * comptent. */
+void test_m_stray_current_stays_out_of_the_overload_decision(void)
 {
     chip[3].bus_v = 0.0;
     boot();
@@ -614,8 +620,11 @@ void test_m_stray_current_counts_in_the_net_current(void)
     chip[0].current_a = chip[1].current_a = 1.0;
     spaced(N);
     TEST_ASSERT_TRUE(prot.stray_current[2]);
+    chip[0].current_a = chip[1].current_a = 9.0; /* 18 A pour 2 voies à 10 A */
+    tick();
     TEST_ASSERT_FALSE(bmu_protection_fleet_overload(&prot));
-    chip[0].current_a = chip[1].current_a = 9.0; /* 31 A pour 3 voies à 10 A */
+    TEST_ASSERT_TRUE(mosfet_on(0) && mosfet_on(1));
+    chip[0].current_a = chip[1].current_a = 10.2;
     tick();
     TEST_ASSERT_TRUE(bmu_protection_fleet_overload(&prot));
     TEST_ASSERT_FALSE(mosfet_on(0) || mosfet_on(1));
@@ -692,7 +701,7 @@ static void run_chemistry_stray_tests(void)
     RUN_TEST(test_m_detection_alone_changes_nothing);
     RUN_TEST(test_m_stray_counts_on_the_bus);
     RUN_TEST(test_m_stray_needs_a_sensor_and_a_board);
-    RUN_TEST(test_m_stray_current_counts_in_the_net_current);
+    RUN_TEST(test_m_stray_current_stays_out_of_the_overload_decision);
     RUN_TEST(test_m_strays_alone_do_not_latch_a_fleet_overload);
     RUN_TEST(test_m_stray_is_published_and_cleared_on_change);
     RUN_TEST(test_m_banner_lists_the_stray_channels);

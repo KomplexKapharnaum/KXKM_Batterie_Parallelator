@@ -140,6 +140,7 @@ typedef enum {
     CMD_CONFIRM_BOARD_REMOVED,  /**< La carte de la voie désignée est retirée */
     CMD_RESET_STORE,            /**< Mémoire des verrous illisible ou perdue */
     CMD_ACK_OVERLOAD,           /**< Acquittement surcharge parc (écran) */
+    CMD_CHARGE_FLEET,           /**< Mise en charge du parc : lève le seuil de retour */
 } bmu_cmd_type_t;
 
 typedef struct {

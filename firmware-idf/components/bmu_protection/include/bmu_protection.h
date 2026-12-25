@@ -75,6 +75,7 @@ typedef struct {
     struct {
         uint32_t          ticket;
         esp_err_t         result;
+        int               count;
     } results[BMU_CMD_RESULTS];
     bmu_battery_state_t   battery_state[BMU_MAX_BATTERIES];
     uint8_t               imbalance_count[BMU_MAX_BATTERIES]; /**< Consecutive imbalance cycles */
@@ -93,6 +94,14 @@ typedef struct {
     bool                  stray_current[BMU_MAX_BATTERIES];   /**< Passante hors commande */
     uint8_t               stray_count[BMU_MAX_BATTERIES];
     int64_t               open_since_ms[BMU_MAX_BATTERIES];   /**< Ouverture confirmée */
+    bmu_cut_cause_t       error_cause[BMU_MAX_BATTERIES];     /**< Motif du verrou ERROR (RAM) */
+    uint8_t               ov_count[BMU_MAX_BATTERIES];        /**< Cycles en surtension de suite */
+    int64_t               ov_since_ms[BMU_MAX_BATTERIES];     /**< Premier de ces cycles */
+    uint32_t              uv_check_mask;  /**< Sous-tensions à confirmer par relecture */
+    uint32_t              explicit_mask;  /**< ON opérateur différés (parmi pending_mask) */
+    uint32_t              charge_mask;    /**< Voies d'une mise en charge du parc à fermer */
+    int64_t               charge_ms;      /**< Date de cette commande */
+    int                   command_count;  /**< Voies concernées par la commande en cours */
 
     // RTOS task + queue infrastructure
     bmu_protection_queues_t queues;
@@ -120,6 +129,17 @@ typedef struct {
  *  0xB903, bmu_ina237.h), il en faut deux. L'ouverture du MOSFET (quelques ms)
  *  est couverte par la marge. */
 #define BMU_STRAY_SETTLE_MS        500
+
+/** Au-delà, ERROR sur relecture immédiate, quel que soit le profil : le seuil
+ *  unique d'avant les profils de chimie. */
+#define BMU_ABS_MAX_VOLTAGE_MV     30000
+/** Cycles consécutifs en surtension du profil avant ERROR : une conversion dure
+ *  69 ms, chaque cycle de 200 ms en lit une nouvelle. */
+#define BMU_OVERVOLTAGE_CONFIRM_CYCLES CONFIG_BMU_OVERVOLTAGE_CONFIRM_CYCLES
+
+/** Durée pendant laquelle les voies d'une mise en charge du parc restent
+ *  demandées (délai de reconnexion et attente du groupe). */
+#define BMU_CHARGE_WAIT_MS         (2LL * BMU_RECONNECT_DELAY_MS)
 
 #define BMU_IMBALANCE_CONFIRM_CYCLES 3  /**< Cycles d'imbalance avant disconnect */
 /** Lectures consécutives avant de croire une tension suspecte : un parasite
@@ -220,6 +240,16 @@ esp_err_t bmu_protection_reset_store(bmu_protection_ctx_t *ctx);
 /** Acquittement de la surcharge parc, à l'écran seulement. */
 esp_err_t bmu_protection_ack_overload(bmu_protection_ctx_t *ctx);
 bool bmu_protection_fleet_overload(const bmu_protection_ctx_t *ctx);
+
+/** Mise en charge du parc : lève l'exigence du seuil de retour des voies
+ *  coupées pour sous-tension et revenues au-dessus de la coupure basse ; la
+ *  reconnexion du même cycle ferme le plus grand groupe compatible. *count :
+ *  voies concernées. ESP_ERR_NOT_FOUND : aucune ; ESP_ERR_NOT_ALLOWED :
+ *  surcharge parc ; ESP_ERR_INVALID_STATE : verrous perdus ou topologie. */
+esp_err_t bmu_protection_charge_fleet(bmu_protection_ctx_t *ctx, int *count);
+
+/** Voies concernées par la commande exécutée (mise en charge du parc). */
+bool bmu_protection_get_count(bmu_protection_ctx_t *ctx, uint32_t ticket, int *count);
 
 /** Poste une commande ; *ticket (facultatif) sert à lire son résultat. */
 esp_err_t bmu_protection_post(bmu_protection_ctx_t *ctx, bmu_cmd_type_t type,
