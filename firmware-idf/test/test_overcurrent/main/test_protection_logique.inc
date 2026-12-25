@@ -1404,7 +1404,11 @@ void test_t_manual_on_lets_the_group_close(void)
     uint32_t ticket = 0;
     TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_post(&prot, CMD_WEB_SWITCH, 0, true, &ticket));
     expect_group_closed_without_channel0(ticket);
-    TEST_ASSERT_FALSE(prot.operator_off[0]);
+    TEST_ASSERT_TRUE_MESSAGE(prot.operator_off[0], "arrêt levé par un ON refusé");
+    chip[1].bus_v = chip[2].bus_v = 27.0; /* le bus rejoint la voie 1 */
+    later();
+    ticks(3);
+    TEST_ASSERT_FALSE_MESSAGE(mosfet_on(0), "fermée après un refus");
 }
 
 void test_t_rint_close_lets_the_group_close(void)
@@ -1796,6 +1800,180 @@ void test_t_empty_bus_waits_for_a_delayed_channel_still_out_of_range(void)
     for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_TRUE(mosfet_on(i));
 }
 
+/* ── Relecture de c67e86b ─────────────────────────────────────────── */
+
+/* Bus vide, la voie 1 attend son délai, la voie 0 est arrêtée et échue. */
+static void on_requested_while_another_waits(uint32_t *ticket)
+{
+    pair();
+    boot_connected();
+    ticks(1);
+    wire_queues();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 0, false));
+    later();
+    chip[1].bus_v = 23.0;
+    tick();
+    chip[1].bus_v = 27.0;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_post(&prot, CMD_WEB_SWITCH, 0, true, ticket));
+    tick();
+}
+
+void test_u_pending_on_reports_its_real_result(void)
+{
+    uint32_t ticket = 0;
+    esp_err_t result = ESP_FAIL;
+    on_requested_while_another_waits(&ticket);
+    TEST_ASSERT_FALSE_MESSAGE(bmu_protection_get_result(&prot, ticket, &result), "répondu trop tôt");
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FINISHED, bmu_protection_wait(&prot, ticket, 50));
+    later();
+    ticks(2);
+    TEST_ASSERT_TRUE(bmu_protection_get_result(&prot, ticket, &result));
+    TEST_ASSERT_EQUAL(ESP_OK, result);
+    TEST_ASSERT_TRUE(mosfet_on(0));
+    TEST_ASSERT_FALSE(prot.operator_off[0]);
+    TEST_ASSERT_EQUAL(1, prot.nb_switch[0]);
+}
+
+/* L'arrêt reste mémorisé tant que la voie n'est pas fermée. */
+void test_u_pending_on_does_not_persist_the_lift(void)
+{
+    uint32_t ticket = 0;
+    on_requested_while_another_waits(&ticket);
+    chip[1].bus_v = 27.0;
+    later();
+    boot(); /* redémarrage pendant l'attente */
+    later();
+    ticks(4);
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_TRUE(prot.operator_off[0]);
+}
+
+void test_u_pending_on_beyond_the_bound_restores_the_stop(void)
+{
+    uint32_t ticket = 0;
+    esp_err_t result = ESP_OK;
+    on_requested_while_another_waits(&ticket);
+    /* la voie 1 ne cesse de rebondir : son délai est réarmé */
+    for (int k = 0; k < 3; k++) {
+        fake_us += 4000 * 1000LL;
+        prot.cut_time_ms[1] = fake_us / 1000;
+        tick();
+    }
+    TEST_ASSERT_TRUE(bmu_protection_get_result(&prot, ticket, &result));
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, result);
+    TEST_ASSERT_TRUE(prot.operator_off[0]);
+    later();
+    ticks(3);
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+void test_u_off_cancels_a_pending_on(void)
+{
+    uint32_t ticket = 0, off = 0;
+    esp_err_t result = ESP_OK;
+    on_requested_while_another_waits(&ticket);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_post(&prot, CMD_WEB_SWITCH, 0, false, &off));
+    tick();
+    TEST_ASSERT_TRUE(bmu_protection_get_result(&prot, ticket, &result));
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, result);
+    later();
+    ticks(3);
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_TRUE(prot.operator_off[0]);
+}
+
+/* 2. Écriture en échec sur une voie qui n'était pas arrêtée. */
+void test_u_failed_on_does_not_create_a_stop(void)
+{
+    alone();
+    boot_connected();
+    chip[0].bus_v = 23.0;
+    tick();
+    chip[0].bus_v = 27.0;
+    tick(); /* mesurée, encore en délai */
+    later();
+    expander.lost_writes = 1;
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FINISHED, bmu_protection_web_switch(&prot, 0, true));
+    tick();
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_FALSE_MESSAGE(prot.operator_off[0], "arrêt créé par un ON en échec");
+    later();
+    ticks(2);
+    TEST_ASSERT_TRUE(mosfet_on(0));
+}
+
+/* 4. Deux ON de la même voie : le premier ticket reçoit une réponse. */
+void test_u_second_on_answers_the_first_ticket(void)
+{
+    uint32_t first = 0, second = 0;
+    esp_err_t result = ESP_OK;
+    on_requested_while_another_waits(&first);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_post(&prot, CMD_WEB_SWITCH, 0, true, &second));
+    tick();
+    TEST_ASSERT_TRUE_MESSAGE(bmu_protection_get_result(&prot, first, &result), "ticket oublié");
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, result);
+    later();
+    ticks(2);
+    TEST_ASSERT_TRUE(bmu_protection_get_result(&prot, second, &result));
+    TEST_ASSERT_EQUAL(ESP_OK, result);
+}
+
+/* 3. R_int : le bus tombe pendant la mesure, la voie rejoindra le groupe. */
+static int64_t rint_start_us;
+static void other_channel_drops_during_rint(TickType_t t)
+{
+    fake_us += (int64_t)t * 10000;
+    const int64_t since = fake_us - rint_start_us;
+    chip[1].bus_v = (since > 5000000 && since < 5300000) ? 23.0 : 27.0;
+    tick();
+    chip[0].bus_v = mosfet_on(0) ? 27.0 : 27.1;
+}
+
+void test_u_rint_measure_stays_valid_when_the_group_takes_over(void)
+{
+    rint_two_channels(1.0);
+    rint_start_us = fake_us;
+    delay_hook = other_channel_drops_during_rint;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_rint_measure(0, BMU_RINT_TRIGGER_ON_DEMAND));
+    TEST_ASSERT_TRUE(bmu_rint_get_cached(0).valid);
+    delay_hook = NULL;
+    TEST_ASSERT_TRUE_MESSAGE(prot.cut_seen[1] && prot.rint_rejoin, "le bus n'est pas tombé");
+    chip[1].bus_v = 27.0;
+    tick();
+    later();
+    ticks(3);
+    TEST_ASSERT_TRUE(mosfet_on(0) && mosfet_on(1));
+    TEST_ASSERT_EQUAL_MESSAGE(1, prot.nb_switch[0], "refermeture R_int comptée");
+}
+
+/* 6. Fenêtre SOH : 60 s (scripts/ml, --window 60). */
+void test_u_soh_window_restarts_after_sixty_seconds(void)
+{
+    bmu_soh_accum_t a;
+    bmu_soh_window_reset(&a);
+    float dv = 0, di = 0;
+    TEST_ASSERT_FALSE(bmu_soh_window_push(&a, 27.0f, 1.0f, 0, &dv, &di));
+    for (int k = 1; k < 6; k++) {
+        TEST_ASSERT_TRUE(bmu_soh_window_push(&a, 27.0f, 1.0f, k * 10000, &dv, &di));
+    }
+    TEST_ASSERT_EQUAL(6, a.n);
+    TEST_ASSERT_FALSE(bmu_soh_window_push(&a, 26.0f, 2.0f, 60000, &dv, &di));
+    TEST_ASSERT_EQUAL(1, a.n);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 26.0f, a.v_min);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 26.0f, a.v_max);
+}
+
+void test_u_soh_first_variation_is_between_two_samples(void)
+{
+    bmu_soh_accum_t a;
+    bmu_soh_window_reset(&a);
+    float dv = 99, di = 99;
+    bmu_soh_window_push(&a, 27.0f, 3.0f, 0, &dv, &di);
+    TEST_ASSERT_TRUE(bmu_soh_window_push(&a, 26.9f, 3.5f, 10000, &dv, &di));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -0.1f, dv);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.5f, di);
+}
+
 static void run_logic_tests(void)
 {
     RUN_TEST(test_l1_first_cycles_never_close_29_and_25_together);
@@ -1895,4 +2073,13 @@ static void run_logic_tests(void)
     RUN_TEST(test_t_failed_all_off_on_one_board_is_tracked_and_retried);
     RUN_TEST(test_t_channel_is_set_aside_after_three_unconfirmed_closures);
     RUN_TEST(test_t_empty_bus_waits_for_a_delayed_channel_still_out_of_range);
+    RUN_TEST(test_u_pending_on_reports_its_real_result);
+    RUN_TEST(test_u_pending_on_does_not_persist_the_lift);
+    RUN_TEST(test_u_pending_on_beyond_the_bound_restores_the_stop);
+    RUN_TEST(test_u_off_cancels_a_pending_on);
+    RUN_TEST(test_u_failed_on_does_not_create_a_stop);
+    RUN_TEST(test_u_second_on_answers_the_first_ticket);
+    RUN_TEST(test_u_rint_measure_stays_valid_when_the_group_takes_over);
+    RUN_TEST(test_u_soh_window_restarts_after_sixty_seconds);
+    RUN_TEST(test_u_soh_first_variation_is_between_two_samples);
 }

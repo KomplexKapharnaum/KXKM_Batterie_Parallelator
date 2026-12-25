@@ -112,6 +112,32 @@ static esp_err_t save_u16(const char *key, uint16_t value)
     return ret;
 }
 
+/**
+ * @brief Efface les identifiants WiFi/MQTT laissés par les anciens firmwares.
+ * Plus rien ne les lit ni ne permet de les effacer. Valeurs jamais journalisées.
+ */
+static void erase_network_keys(void)
+{
+    static const char *const KEYS[] = {
+        "wifi_ssid", "wifi_pass", "mqtt_uri", "mqtt_user", "mqtt_pass",
+    };
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    bool erased = false;
+    for (const char *key : KEYS) {
+        const esp_err_t ret = nvs_erase_key(h, key);
+        if (ret == ESP_OK) {
+            erased = true;
+        } else if (ret != ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGW(TAG, "NVS '%s' non efface : %s", key, esp_err_to_name(ret));
+        }
+    }
+    if (erased && nvs_commit(h) == ESP_OK) {
+        ESP_LOGI(TAG, "Identifiants reseau obsoletes effaces");
+    }
+    nvs_close(h);
+}
+
 /* ── API publique : load ───────────────────────────────────────────── */
 
 esp_err_t bmu_config_load(void)
@@ -130,6 +156,8 @@ esp_err_t bmu_config_load(void)
     strncpy(s_victron_ble_key, CONFIG_BMU_VICTRON_BLE_KEY, sizeof(s_victron_ble_key) - 1);
     s_victron_ble_key[sizeof(s_victron_ble_key) - 1] = '\0';
     s_victron_ble_enabled = true;
+
+    erase_network_keys();
 
     /* Tenter de surcharger depuis NVS */
     nvs_handle_t h;

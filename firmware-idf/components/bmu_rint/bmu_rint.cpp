@@ -215,6 +215,8 @@ static esp_err_t close_after_measure(uint8_t idx)
         if (ret != ESP_ERR_NOT_FINISHED) break;
         vTaskDelay(pdMS_TO_TICKS(RINT_CLOSE_RETRY_MS));
     }
+    /* Le bus est tombé : la voie se refermera avec le groupe, mesure valide */
+    if (ret == BMU_ERR_JOINS_GROUP) return ESP_OK;
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Bat %d non refermée par la mesure (%s)", idx, esp_err_to_name(ret));
         bmu_protection_post(s_prot, CMD_RINT_ABORT, idx, false, NULL);

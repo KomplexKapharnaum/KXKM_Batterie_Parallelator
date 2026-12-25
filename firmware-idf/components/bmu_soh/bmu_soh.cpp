@@ -7,6 +7,8 @@
  */
 
 #include "bmu_soh.h"
+#include "bmu_soh_window.h"
+#include "esp_timer.h"
 #include "bmu_ina237.h"
 #if CONFIG_BMU_RINT_ENABLED
 #include "bmu_rint.h"
@@ -58,15 +60,7 @@ static bool s_ready = false;
 
 static float s_soh_cache[BMU_MAX_BATTERIES];
 
-/* ── Feature accumulation state (per battery) ─────────────────────── */
-
-typedef struct {
-    float v_sum, v_sq_sum;
-    float i_sum, i_sq_sum;
-    float v_min, v_max, i_max;
-    float prev_v, prev_i;
-    int   n;
-} bmu_soh_accum_t;
+/* ── Feature accumulation state (per battery) : bmu_soh_window.h ──── */
 
 static bmu_soh_accum_t s_accum[BMU_MAX_BATTERIES];
 
@@ -78,8 +72,7 @@ static bmu_protection_ctx_t  *s_prot = NULL;
 static void reset_channel(int idx)
 {
     s_soh_cache[idx] = -1.0f;
-    memset(&s_accum[idx], 0, sizeof(bmu_soh_accum_t));
-    s_accum[idx].v_min = 99999.0f;
+    bmu_soh_window_reset(&s_accum[idx]);
 }
 
 /* ── Init ─────────────────────────────────────────────────────────── */
@@ -153,24 +146,18 @@ float bmu_soh_predict(bmu_battery_manager_t *mgr,
     /* Update accumulator */
     bmu_soh_accum_t *a = &s_accum[idx];
     float v = v_mv / 1000.0f;  /* Convert mV -> V for model */
-    a->v_sum += v;
-    a->v_sq_sum += v * v;
-    a->i_sum += i_a;
-    a->i_sq_sum += i_a * i_a;
-    if (v < a->v_min) a->v_min = v;
-    if (v > a->v_max) a->v_max = v;
-    if (fabsf(i_a) > a->i_max) a->i_max = fabsf(i_a);
-    a->n++;
-
-    if (a->n < 2) return -1.0f;  /* Need at least 2 samples for std/dV */
+    float dv = 0.0f, di = 0.0f;
+    if (!bmu_soh_window_push(a, v, i_a, esp_timer_get_time() / 1000, &dv, &di)) {
+        return -1.0f; /* deux échantillons au moins dans la fenêtre */
+    }
 
     float n = (float)a->n;
     float v_mean = a->v_sum / n;
     float v_std  = sqrtf(fmaxf(0.0f, a->v_sq_sum / n - v_mean * v_mean));
     float i_mean = a->i_sum / n;
     float i_std  = sqrtf(fmaxf(0.0f, a->i_sq_sum / n - i_mean * i_mean));
-    float dv_dt  = (a->n > 1) ? (v - a->prev_v) : 0.0f;
-    float di_dt  = (a->n > 1) ? (i_a - a->prev_i) : 0.0f;
+    float dv_dt  = dv;
+    float di_dt  = di;
 
     /* Resistance interne : priorité à la mesure rint cachée, fallback dV/dI */
     float r_int;
@@ -184,9 +171,6 @@ float bmu_soh_predict(bmu_battery_manager_t *mgr,
 #else
     r_int = (fabsf(di_dt) > 0.001f) ? fabsf(dv_dt / di_dt) : 0.05f;
 #endif
-
-    a->prev_v = v;
-    a->prev_i = i_a;
 
     /* Build 13-feature vector (same order as training) */
     float features[NUM_FEATURES] = {

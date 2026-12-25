@@ -1,7 +1,7 @@
 # Les dépendances sont résolues avant la lecture du sdkconfig : elles doivent
 # être identiques dans les deux branches.
 set(SOH_REQUIRES bmu_protection bmu_ina237)
-set(SOH_PRIV_REQUIRES bmu_config bmu_rint espressif__esp-tflite-micro)
+set(SOH_PRIV_REQUIRES bmu_config bmu_rint espressif__esp-tflite-micro esp_timer)
 
 if(CONFIG_BMU_SOH_ENABLED)
     idf_component_register(

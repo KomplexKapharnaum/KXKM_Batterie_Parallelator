@@ -14,6 +14,7 @@
 #include "bmu_config.h"
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "host/ble_hs.h"
@@ -28,7 +29,7 @@ static const char *TAG = "BLE_CTRL";
 typedef struct __attribute__((packed)) {
     uint8_t last_cmd;      /* 0=switch, 1=reset, 2=config */
     uint8_t battery_idx;   /* 0xFF si N/A (config) */
-    uint8_t result;        /* 0=OK, 1=invalid_idx, 2=locked, 3=error */
+    uint8_t result;        /* 0=OK, 1=invalid_idx, 2=locked, 3=error, 4=en attente */
 } ble_control_status_t;
 
 static ble_control_status_t s_last_status = { 0, 0xFF, 0 };
@@ -45,6 +46,44 @@ static void notify_status(void)
     if (om) {
         ble_gatts_notify_custom(0xFFFF, s_status_val_handle, om);
     }
+}
+
+/* ── Demande en attente : son résultat est notifié quand il tombe ── */
+static esp_timer_handle_t s_pending_timer = NULL;
+static uint32_t s_pending_ticket = 0;
+static uint8_t s_pending_idx = 0xFF;
+
+static void pending_watch_cb(void *arg)
+{
+    (void)arg;
+    esp_err_t ret = ESP_FAIL;
+    if (!bmu_protection_get_result(bmu_ble_get_prot(), s_pending_ticket, &ret)) return;
+    esp_timer_stop(s_pending_timer);
+    s_last_status = { 0, s_pending_idx,
+                      (uint8_t)(ret == ESP_OK ? 0 : ret == ESP_ERR_NOT_ALLOWED ? 2 : 3) };
+    notify_status();
+}
+
+static void pending_watch_start(uint32_t ticket, uint8_t battery_idx)
+{
+    if (s_pending_timer == NULL) {
+        const esp_timer_create_args_t args = {
+            .callback = pending_watch_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "ble_cmd_wait",
+            .skip_unhandled_events = true,
+        };
+        if (esp_timer_create(&args, &s_pending_timer) != ESP_OK) {
+            ESP_LOGE(TAG, "esp_timer_create (attente commande) échec");
+            s_pending_timer = NULL;
+            return;
+        }
+    }
+    esp_timer_stop(s_pending_timer); /* sans effet s'il est arrêté */
+    s_pending_ticket = ticket;
+    s_pending_idx = battery_idx;
+    esp_timer_start_periodic(s_pending_timer, 500000); /* 500 ms */
 }
 
 /* ── UUIDs ────────────────────────────────────────────────────────── */
@@ -168,8 +207,11 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         }
 
         /* Exécutée par la tâche de protection */
-        esp_err_t ret = bmu_protection_request(prot, CMD_WEB_SWITCH, battery_idx,
-                                               on_off != 0, CTRL_CMD_TIMEOUT_MS);
+        uint32_t ticket = 0;
+        esp_err_t ret = bmu_protection_post(prot, CMD_WEB_SWITCH, battery_idx,
+                                            on_off != 0, &ticket);
+        if (ret == ESP_OK) ret = bmu_protection_wait(prot, ticket, CTRL_CMD_TIMEOUT_MS);
+        if (ret == ESP_ERR_NOT_FINISHED) pending_watch_start(ticket, battery_idx);
         if (ret == ESP_OK) {
             s_last_status.result = 0;
             ESP_LOGI(TAG, "Switch bat[%d] -> %s", battery_idx, on_off ? "ON" : "OFF");
@@ -177,6 +219,8 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
             s_last_status.result = 1;
         } else if (ret == ESP_ERR_NOT_ALLOWED) {
             s_last_status.result = 2; /* locked */
+        } else if (ret == ESP_ERR_NOT_FINISHED) {
+            s_last_status.result = 4; /* en attente : résultat notifié ensuite */
         } else {
             s_last_status.result = 3; /* error */
         }
@@ -270,7 +314,9 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
 
     case CTRL_CHR_WIFI_CONFIG:
     case CTRL_CHR_MQTT_CONFIG:
-        /* Plus rien n'est stocké. */
+        /* Plus rien n'est stocké : refus signalé aussi par le statut. */
+        s_last_status = { (uint8_t)(chr_id == CTRL_CHR_WIFI_CONFIG ? 3 : 5), 0xFF, 3 };
+        notify_status();
         return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
 
     case CTRL_CHR_BAT_LABEL: { /* BAT_LABEL — set battery label */

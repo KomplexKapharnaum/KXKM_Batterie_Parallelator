@@ -2,7 +2,7 @@
  * bmu_storage.cpp — SD card logger (SPI on PMOD2) + NVS credentials
  *
  * SD : FAT32 via SPI bus, fichier CSV append-only
- * NVS : namespace "bmu" pour WiFi/MQTT credentials et config persistante
+ * NVS : namespace "bmu" pour la config persistante
  */
 
 #include "bmu_storage.h"

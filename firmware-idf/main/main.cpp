@@ -245,7 +245,6 @@ extern "C" void app_main(void)
     // Wire RTOS queues to protection
     bmu_protection_queues_t prot_queues = {
         .q_display  = s_q_display,
-        .q_cloud    = NULL, /* plus de consommateur */
         .q_ble      = s_q_ble,
         .q_cmd      = s_q_cmd,
     };

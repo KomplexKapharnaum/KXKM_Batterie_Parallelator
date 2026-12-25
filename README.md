@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>Battery Management Unit for parallel 24-30V packs</strong><br>
-  Up to 32 batteries &middot; ESP32-S3 &middot; BLE + MQTT + InfluxDB &middot; iOS companion app
+  Up to 32 batteries &middot; ESP32-S3 &middot; BLE &middot; iOS companion app
 </p>
 
 <p align="center">
@@ -37,13 +37,12 @@ Built by [L'Electron Rare](https://lelectronrare.fr) for [KompleX KapharnaüM](h
 | Feature | Description |
 |---------|-------------|
 | Per-battery protection | Under/over-voltage, over-current, imbalance detection |
-| Auto-reconnection | Exponential backoff with permanent lock after 5 faults |
-| Soft-balancing | Duty-cycling with opportunistic R_int measurement |
+| Auto-reconnection | 10 s delay, lock after 5 reconnections (kept across reboots) |
+| R_int measurement | On demand, over BLE |
 | Victron integration | BLE Instant Readout + GATT SmartShunt emulation + device scanner |
 | Touchscreen UI | 320x240 LVGL display with battery grid, SOH, charts |
 | iOS companion app | BLE real-time monitoring, offline cache, role-based access |
-| Cloud telemetry | MQTT + InfluxDB + Grafana with offline persistence |
-| OTA updates | Dual-partition with automatic rollback |
+| No IP network | The firmware has no WiFi, MQTT, InfluxDB or OTA |
 
 ---
 
@@ -72,69 +71,62 @@ cd kxkm-api && cp .env.example .env && docker compose up -d
 ## Architecture
 
 ```
-                          ┌──────────────────────────┐
-                          │    ESP32-S3-BOX-3         │
-                          │    320x240 LVGL display   │
-                          │    NimBLE + WiFi          │
-                          └─────────┬────────────────┘
-                                    │ I2C 50kHz
-                    ┌───────────────┼───────────────┐
-                    │               │               │
-              ┌─────▼─────┐  ┌─────▼─────┐  ┌─────▼─────┐
-              │ TCA9535    │  │ TCA9535   │  │  ...×8    │
-              │ 4× MOSFET  │  │ 4× LED   │  │           │
-              └─────┬─────┘  └───────────┘  └───────────┘
-                    │
-              ┌─────▼─────┐
-              │ INA237 ×4  │  ← per TCA (voltage + current)
-              └───────────┘
-
-    ┌──────────────────────────────────────────────────────┐
-    │                    Cloud Stack                        │
-    │  BMU ──MQTT──► Mosquitto ──► Telegraf ──► InfluxDB   │
-    │                                              │       │
-    │  iPhone ◄──BLE──► BMU    Grafana ◄───────────┘       │
-    │  iPhone ◄──REST──► FastAPI ◄─────────────────┘       │
-    └──────────────────────────────────────────────────────┘
+          ┌──────────────────────────┐
+          │    ESP32-S3-BOX-3        │
+          │    320x240 LVGL display  │◄──BLE──► iOS app, Victron
+          │    NimBLE (no IP stack)  │
+          └────────────┬─────────────┘
+                       │ I2C (dock bus)
+          ┌────────────┴────────────┐
+    ┌─────▼──────┐            ┌─────▼──────┐
+    │ TCA9535 ×8 │            │ INA237 ×32 │
+    │ MOSFET+LED │            │ V and I    │
+    └────────────┘            └────────────┘
 ```
 
-### Firmware Components (ESP-IDF, 25 modules)
+One TCA9535 and four INA237 per board.
+
+### Firmware Components (ESP-IDF, `firmware-idf/components`)
 
 | Component | Role |
 |-----------|------|
-| `bmu_protection` | State machine: 5 states, 5 criteria, permanent lock |
-| `bmu_balancer` | Soft-balancing duty-cycling + R_int measurement |
-| `bmu_ina237` | 16× INA237 power monitors (2mΩ shunt) |
-| `bmu_tca9535` | 8× GPIO expanders (switches + LEDs) |
-| `bmu_ble` | NimBLE 4 GATT services + Victron SmartShunt |
-| `bmu_ble_victron` | Victron Instant Readout (AES-CTR encrypted ads) |
-| `bmu_ble_victron_scan` | BLE central scanner for Victron devices |
-| `bmu_display` | LVGL: battery grid, pack info, SOH, charts, swipe |
-| `bmu_influx` + `_store` | InfluxDB client + offline FAT/SD persistence |
-| `bmu_mqtt` | ESP-MQTT with auth credentials |
-| `bmu_vedirect` | Victron VE.Direct UART parser (solar charger) |
-| `bmu_rint` | Internal resistance pulse measurement |
-| `bmu_web` | HTTP + WebSocket with token auth + rate limiting |
-| `bmu_config` | NVS runtime config + Victron device keys |
-| `bmu_storage` | NVS, FAT, SPIFFS, SD card, USB MSC |
-| `bmu_ota` | OTA firmware update with rollback |
+| `bmu_protection` | Sole owner of the switches: channel states, latches, fleet overload |
+| `bmu_ina237` / `bmu_tca9535` | Sensor and expander drivers |
+| `bmu_i2c` / `bmu_i2c_bitbang` | I2C buses (the bit-bang bus is not covered by protection) |
+| `bmu_i2c_hotplug` | Board detection and channel holds |
+| `bmu_rint` | Internal resistance, on demand |
+| `bmu_soh` | On-device SOH estimate (TFLite Micro) |
+| `bmu_ble` | NimBLE GATT services |
+| `bmu_ble_victron` / `_gatt` / `_scan` | Victron advertising, SmartShunt emulation, scanner |
+| `bmu_vedirect` | VE.Direct input (disabled by default) |
+| `bmu_display` | LVGL screen |
+| `bmu_climate` | AHT30 temperature and humidity |
+| `bmu_config` / `bmu_storage` / `bmu_types` | Settings, NVS/FAT/SD, shared types |
 
 ### Protection Logic
 
-```
-Nb_switch < 5   →  Reconnect immediately when condition clears
-Nb_switch == 5  →  10-second delay before reconnection
-Nb_switch > 5   →  Permanent lock (blinking red LED) until reboot
-```
+- A channel closes only if its voltage, current, sensor health and the 10 s
+  delay allow it, and its voltage is within 0.5 V of the estimated bus. With
+  no channel closed, the largest group within 0.5 V closes at once.
+- Out of range or over 10 A: the channel opens and may reconnect.
+- Over 14 A or over-voltage, confirmed by a second reading: ERROR, latched
+  until acknowledged on the screen.
+- More than 5 reconnections: LOCKED, lifted from the screen or over BLE.
+- Net bus current beyond what the closed channels can carry: all open; a
+  single fleet latch may follow, acknowledged on the screen.
+- ERROR, LOCKED, operator OFF and the fleet latch survive a reboot.
 
-| Threshold | Default | Configurable |
-|-----------|---------|:------------:|
-| Min voltage | 24,000 mV | via Kconfig + NVS |
-| Max voltage | 30,000 mV | via Kconfig + NVS |
-| Max current | 10,000 mA | via Kconfig + NVS |
-| Imbalance | 1,000 mV | via Kconfig + NVS |
-| Reconnect delay | 10,000 ms | via Kconfig |
-| Switch limit | 5 | via Kconfig |
+| Threshold | Default |
+|-----------|---------|
+| Min voltage | 24,000 mV |
+| Max voltage | 30,000 mV |
+| Max current | 10,000 mA |
+| Closing voltage window | 500 mV |
+| In-service imbalance | 1,000 mV |
+| Reconnect delay | 10,000 ms |
+| Reconnection limit | 5 |
+
+The protection uses the Kconfig values.
 
 ### LED Behavior
 
@@ -187,6 +179,8 @@ Supported Victron record types: Solar (0x01), Battery (0x02), Inverter (0x03), D
 
 ## Cloud Infrastructure
 
+The firmware no longer sends anything to this stack. It remains in `kxkm-api/`.
+
 Docker stack on `kxkm-ai` server:
 
 | Service | Port | Role |
@@ -198,8 +192,6 @@ Docker stack on `kxkm-ai` server:
 | Grafana 11 | 3001 | 3 dashboards (live, fleet, solar) |
 
 **Setup**: `cp .env.example .env` — fill all secrets (API key, InfluxDB token, MQTT credentials, Grafana password, CORS origins). All secrets via `${...}` env vars, `chmod 600 .env`.
-
-**Offline resilience**: when WiFi/InfluxDB is unreachable, telemetry is persisted to internal FAT flash (`/fatfs/influx/`) with 2-file rotation (512KB each). Automatic replay on reconnection.
 
 ---
 

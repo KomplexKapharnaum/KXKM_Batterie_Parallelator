@@ -19,10 +19,12 @@ extern "C" {
 // Queue configuration for snapshot distribution
 typedef struct {
     QueueHandle_t q_display;
-    QueueHandle_t q_cloud;
     QueueHandle_t q_ble;
     QueueHandle_t q_cmd;
 } bmu_protection_queues_t;
+
+/** Refermeture R_int laissée à la reconnexion du groupe : fin normale. */
+#define BMU_ERR_JOINS_GROUP  0x7B01
 
 /** Résultats de commandes gardés pour les appelants. */
 #define BMU_CMD_RESULTS 16
@@ -58,7 +60,9 @@ typedef struct {
     uint32_t              failed_mask;    /**< Fermetures refusées dans ce cycle */
     /* Commandes dont le résultat attend la décision de fin de cycle (bus ouvert) */
     uint32_t              pending_mask;
-    uint32_t              pending_manual; /**< Parmi elles, les ON de l'opérateur */
+    uint32_t              pending_was_off; /**< Arrêt demandé avant ce ON, à reposer si refus */
+    int64_t               pending_since_ms[BMU_MAX_BATTERIES];
+    uint32_t              rint_rejoin;    /**< Réservations R_int rendues à la reconnexion */
     uint32_t              pending_ticket[BMU_MAX_BATTERIES];
     int8_t                deferred;       /**< Voie différée par la commande en cours */
     bool                  store_ok;       /**< Faux : verrous illisibles, rien ne se ferme */
@@ -207,6 +211,10 @@ esp_err_t bmu_protection_post(bmu_protection_ctx_t *ctx, bmu_cmd_type_t type,
 
 /** Vrai quand la commande a été exécutée ; son résultat est dans *out. */
 bool bmu_protection_get_result(bmu_protection_ctx_t *ctx, uint32_t ticket, esp_err_t *out);
+
+/** Attend le résultat d'un ticket. ESP_ERR_NOT_FINISHED si la demande est
+ *  toujours en attente (bus ouvert), ESP_ERR_TIMEOUT sinon. */
+esp_err_t bmu_protection_wait(bmu_protection_ctx_t *ctx, uint32_t ticket, uint32_t timeout_ms);
 
 /** Poste une commande et attend son résultat (ESP_ERR_TIMEOUT sinon ; la
  *  commande reste en file). Jamais depuis la tâche de protection. */

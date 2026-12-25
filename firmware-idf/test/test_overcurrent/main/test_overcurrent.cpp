@@ -17,6 +17,7 @@
  */
 #include "unity.h"
 #include "bmu_protection.h"
+#include "bmu_soh_window.h"
 #include "bmu_protection_store.h"
 #include "bmu_i2c.h"
 #include "bmu_rint.h"

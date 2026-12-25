@@ -46,7 +46,7 @@ $(BUILD)/test_ble_soh: test_ble_soh/main/test_ble_soh.cpp download_unity
 # EXTRA_CXXFLAGS=-DTEST_MAX_CURRENT_A=10.0f rejoue l'ancienne échelle.
 OC_GEN = $(BUILD)/overcurrent
 OC_INC = -Itest_overcurrent/stubs -I$(OC_GEN) \
-         $(foreach c,types config ina237 protection tca9535 rint i2c i2c_bitbang i2c_hotplug climate,-I../components/bmu_$(c)/include)
+         $(foreach c,types config ina237 protection tca9535 rint soh i2c i2c_bitbang i2c_hotplug climate,-I../components/bmu_$(c)/include)
 OC_SRC = test_overcurrent/main/test_overcurrent.cpp \
          ../components/bmu_i2c/bmu_i2c.cpp \
          ../components/bmu_climate/bmu_climate.cpp \

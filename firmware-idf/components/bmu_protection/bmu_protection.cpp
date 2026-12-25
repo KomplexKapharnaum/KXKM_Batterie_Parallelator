@@ -252,7 +252,8 @@ static void persist_flush(bmu_protection_ctx_t *ctx)
     p.fleet_overload = ctx->fleet_overload;
     for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
         if (ctx->error_latched[i]) p.flags[i] |= BMU_PERSIST_ERROR;
-        if (ctx->operator_off[i])  p.flags[i] |= BMU_PERSIST_OFF;
+        /* Un ON en attente ne lève pas l'arrêt mémorisé */
+        if (ctx->operator_off[i] || (ctx->pending_was_off & (1u << i))) p.flags[i] |= BMU_PERSIST_OFF;
         if (ctx->locked[i]) {
             p.flags[i] |= BMU_PERSIST_LOCKED;
             p.nb_switch[i] = (uint8_t)(ctx->nb_switch[i] > 255 ? 255 : ctx->nb_switch[i]);
@@ -929,7 +930,12 @@ static void reconnect(bmu_protection_ctx_t *ctx, const sample_t *samples)
     if (empty) {
         /* Tout le bus est tombé : une mesure R_int en cours est sans objet, sa
          * voie rejoint le groupe au lieu de se refermer seule. */
-        for (int i = 0; i < ctx->nb_ina; i++) ctx->rint_open[i] = false;
+        for (int i = 0; i < ctx->nb_ina; i++) {
+            if (!ctx->rint_open[i]) continue;
+            ctx->rint_open[i] = false;
+            ctx->rint_rejoin |= 1u << i;
+            ctx->overload_reclose[i] = true; /* refermeture R_int : non comptée */
+        }
         if (bus_waiting(ctx, -1)) return;
     } else if (bus_estimate(ctx, &bus_mv) != ESP_OK) {
         return;
@@ -957,14 +963,6 @@ static void reconnect(bmu_protection_ctx_t *ctx, const sample_t *samples)
         if (ctx->overload_reclose[i]) uncounted |= 1u << i;
     }
     const uint32_t done = close_group(ctx, candidates);
-    /* ON de l'opérateur dont la fermeture échoue : l'arrêt demandé reste */
-    const uint32_t lost_manual = ctx->pending_manual & candidates & ~done;
-    for (int i = 0; i < ctx->nb_ina; i++) {
-        if (lost_manual & (1u << i)) {
-            ctx->operator_off[i] = true;
-            ctx->store_dirty = true;
-        }
-    }
     if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         for (int i = 0; i < ctx->nb_ina; i++) {
             if (done & ~uncounted & (1u << i)) ctx->nb_switch[i]++; /* seule transition comptée */
@@ -1200,6 +1198,23 @@ esp_err_t bmu_protection_get_switch_count(bmu_protection_ctx_t *ctx, int idx,
     return ESP_OK;
 }
 
+static void store_result(bmu_protection_ctx_t *ctx, uint32_t ticket, esp_err_t result)
+{
+    if (ticket != 0 && xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        ctx->results[ticket % BMU_CMD_RESULTS].ticket = ticket;
+        ctx->results[ticket % BMU_CMD_RESULTS].result = result;
+        xSemaphoreGive(ctx->state_mutex);
+    }
+}
+
+/* Clôt une demande différée et répond à son ticket. */
+static void drop_pending(bmu_protection_ctx_t *ctx, int idx, esp_err_t result)
+{
+    store_result(ctx, ctx->pending_ticket[idx], result);
+    ctx->pending_ticket[idx] = 0;
+    ctx->pending_mask &= ~(1u << idx);
+}
+
 /* ── ON / OFF demandé par l'opérateur (écran, BLE) ─────────────────── */
 esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int idx, bool on)
 {
@@ -1207,6 +1222,10 @@ esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int idx, bool on)
 
     if (!on) {
         ctx->rint_open[idx] = false;
+        ctx->rint_rejoin &= ~(1u << idx);
+        if (ctx->pending_mask & (1u << idx)) {
+            drop_pending(ctx, idx, ESP_ERR_INVALID_STATE); /* annulé */
+        }
         const esp_err_t ret = force_off(ctx, idx);
         led(ctx, idx, true, false);
         set_state(ctx, idx, BMU_STATE_DISCONNECTED);
@@ -1234,11 +1253,11 @@ esp_err_t bmu_protection_web_switch(bmu_protection_ctx_t *ctx, int idx, bool on)
      * reconnexion ferme le groupe en fin de cycle, qui rend le résultat. */
     if (bus_is_empty(ctx)) {
         if (ctx->operator_off[idx]) {
-            ctx->operator_off[idx] = false;
-            ctx->store_dirty = true;
+            ctx->operator_off[idx] = false; /* mémorisé arrêté jusqu'à la fermeture */
+            ctx->pending_was_off |= 1u << idx;
         }
         ctx->pending_mask |= 1u << idx;
-        ctx->pending_manual |= 1u << idx;
+        ctx->pending_since_ms[idx] = now_ms();
         ctx->deferred = (int8_t)idx;
         return ESP_ERR_NOT_FINISHED;
     }
@@ -1283,6 +1302,7 @@ static esp_err_t rint_open_channel(bmu_protection_ctx_t *ctx, int idx)
     }
 
     ctx->rint_open[idx] = true;
+    ctx->rint_rejoin &= ~(1u << idx);
     ctx->rint_open_ms[idx] = now_ms();
     set_state(ctx, idx, BMU_STATE_DISCONNECTED);
     const esp_err_t ret = force_off(ctx, idx);
@@ -1293,14 +1313,24 @@ static esp_err_t rint_open_channel(bmu_protection_ctx_t *ctx, int idx)
 /* ESP_ERR_NOT_FINISHED : la voie reste réservée, redemander plus tard. */
 static esp_err_t rint_close_channel(bmu_protection_ctx_t *ctx, int idx)
 {
-    if (!ctx->rint_open[idx]) return ESP_ERR_INVALID_STATE; /* coupée entre-temps */
+    if (!ctx->rint_open[idx]) {
+        /* Rendue à la reconnexion quand le bus est tombé : fin normale */
+        if (!(ctx->rint_rejoin & (1u << idx))) return ESP_ERR_INVALID_STATE;
+        if (is_live(ctx, idx, ctx->battery_state[idx])) return ESP_OK;
+        const esp_err_t ready = channel_ready(ctx, idx, 0);
+        return (ready == ESP_OK || ready == ESP_ERR_NOT_FINISHED) ? BMU_ERR_JOINS_GROUP : ready;
+    }
 
-    if (bus_is_empty(ctx)) { /* même traitement que le ON manuel */
+    if (bus_is_empty(ctx)) { /* comme un ON manuel : jamais seule */
         const esp_err_t ready = channel_ready(ctx, idx, CLOSE_AFTER_RINT);
-        if (ready == ESP_ERR_NOT_FINISHED) return ready;
+        if (ready == ESP_ERR_NOT_FINISHED) return ready; /* son propre délai */
         ctx->rint_open[idx] = false;
         if (ready != ESP_OK) return ready;
+        ctx->rint_rejoin |= 1u << idx;
+        ctx->overload_reclose[idx] = true;
+        if (bus_waiting(ctx, idx)) return BMU_ERR_JOINS_GROUP;
         ctx->pending_mask |= 1u << idx;
+        ctx->pending_since_ms[idx] = now_ms();
         ctx->deferred = (int8_t)idx;
         return ESP_ERR_NOT_FINISHED;
     }
@@ -1347,18 +1377,27 @@ bool bmu_protection_get_result(bmu_protection_ctx_t *ctx, uint32_t ticket, esp_e
     return done;
 }
 
-esp_err_t bmu_protection_request(bmu_protection_ctx_t *ctx, bmu_cmd_type_t type,
-                                 uint8_t battery_idx, bool on, uint32_t timeout_ms)
+esp_err_t bmu_protection_wait(bmu_protection_ctx_t *ctx, uint32_t ticket, uint32_t timeout_ms)
 {
-    uint32_t ticket = 0;
-    esp_err_t ret = post_cmd(ctx, type, battery_idx, on, timeout_ms, &ticket);
-    if (ret != ESP_OK) return ret;
-
+    esp_err_t ret = ESP_ERR_TIMEOUT;
     for (uint32_t waited = 0; waited < timeout_ms; waited += 10) {
         vTaskDelay(pdMS_TO_TICKS(10));
         if (bmu_protection_get_result(ctx, ticket, &ret)) return ret;
     }
-    return ESP_ERR_TIMEOUT;
+    for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
+        if (ticket != 0 && ctx->pending_ticket[i] == ticket) return ESP_ERR_NOT_FINISHED;
+    }
+    /* Répondue entre la dernière lecture et le contrôle ci-dessus */
+    return bmu_protection_get_result(ctx, ticket, &ret) ? ret : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t bmu_protection_request(bmu_protection_ctx_t *ctx, bmu_cmd_type_t type,
+                                 uint8_t battery_idx, bool on, uint32_t timeout_ms)
+{
+    uint32_t ticket = 0;
+    const esp_err_t ret = post_cmd(ctx, type, battery_idx, on, timeout_ms, &ticket);
+    if (ret != ESP_OK) return ret;
+    return bmu_protection_wait(ctx, ticket, timeout_ms);
 }
 
 static esp_err_t execute_channel_cmd(bmu_protection_ctx_t *ctx, const bmu_cmd_t *cmd)
@@ -1448,7 +1487,7 @@ void bmu_protection_publish_snapshot(bmu_protection_ctx_t *ctx) {
     /* Copie de tout l'état partagé sous state_mutex (audit H1) : sans cela,
      * la lecture concurrente avec la mesure / le hotplug (qui compacte
      * les tableaux) produit un snapshot incohérent diffusé au
-     * display, cloud et BLE. xQueueOverwrite est fait hors mutex ensuite. */
+     * display et BLE. xQueueOverwrite est fait hors mutex ensuite. */
     if (xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
         return; /* mutex indisponible — on saute la publication de ce cycle */
     }
@@ -1482,43 +1521,48 @@ void bmu_protection_publish_snapshot(bmu_protection_ctx_t *ctx) {
 
     if (ctx->queues.q_display)
         xQueueOverwrite(ctx->queues.q_display, &snap);
-    if (ctx->queues.q_cloud)
-        xQueueOverwrite(ctx->queues.q_cloud, &snap);
     if (ctx->queues.q_ble)
         xQueueOverwrite(ctx->queues.q_ble, &snap);
 }
 
-static void store_result(bmu_protection_ctx_t *ctx, uint32_t ticket, esp_err_t result)
-{
-    if (ticket != 0 && xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        ctx->results[ticket % BMU_CMD_RESULTS].ticket = ticket;
-        ctx->results[ticket % BMU_CMD_RESULTS].result = result;
-        xSemaphoreGive(ctx->state_mutex);
-    }
-}
-
-/* Résultat réel des commandes différées, après la reconnexion du cycle. */
+/* Résultat réel des commandes différées, après la reconnexion du cycle. Une
+ * demande reste en attente tant que la voie pourrait encore se fermer avec le
+ * groupe (une autre attend son délai), au plus le délai de reconnexion. Un refus
+ * repose l'arrêt qui précédait le ON. */
 static void resolve_pending(bmu_protection_ctx_t *ctx)
 {
     for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
-        if (!(ctx->pending_mask & (1u << i))) continue;
-        esp_err_t result = ESP_OK;
-        if (!is_live(ctx, i, ctx->battery_state[i])) {
-            if (ctx->failed_mask & (1u << i)) {
-                result = ESP_FAIL;
-            } else {
-                result = channel_ready(ctx, i, 0);
-                if (result == ESP_OK) {
-                    result = bus_is_empty(ctx) ? ESP_ERR_NOT_FINISHED
-                                               : reference_check(ctx, ctx->battery_voltages[i]);
-                }
+        const uint32_t bit = 1u << i;
+        if (!(ctx->pending_mask & bit)) continue;
+
+        if (is_live(ctx, i, ctx->battery_state[i])) {
+            if (ctx->pending_was_off & bit) {
+                ctx->pending_was_off &= ~bit;
+                ctx->store_dirty = true;
+            }
+            drop_pending(ctx, i, ESP_OK);
+            continue;
+        }
+
+        esp_err_t result = ESP_FAIL;
+        if (!(ctx->failed_mask & bit)) {
+            result = channel_ready(ctx, i, 0);
+            if (result == ESP_OK && !bus_is_empty(ctx)) {
+                result = reference_check(ctx, ctx->battery_voltages[i]);
+            }
+            if (result == ESP_OK) {
+                if (now_ms() - ctx->pending_since_ms[i] <= BMU_RECONNECT_DELAY_MS) continue;
+                result = ESP_ERR_TIMEOUT;
+            } else if (result == ESP_ERR_NOT_FINISHED) {
+                result = ESP_ERR_INVALID_STATE; /* recoupée : son propre délai */
             }
         }
-        store_result(ctx, ctx->pending_ticket[i], result);
-        ctx->pending_ticket[i] = 0;
+        if (ctx->pending_was_off & bit) {
+            ctx->pending_was_off &= ~bit;
+            ctx->operator_off[i] = true;
+        }
+        drop_pending(ctx, i, result);
     }
-    ctx->pending_mask = 0;
-    ctx->pending_manual = 0;
 }
 
 void bmu_protection_process_commands(bmu_protection_ctx_t *ctx) {
@@ -1549,7 +1593,10 @@ void bmu_protection_process_commands(bmu_protection_ctx_t *ctx) {
             break;
         }
         if (ctx->deferred >= 0) {
-            ctx->pending_ticket[ctx->deferred] = cmd.ticket; /* répondu en fin de cycle */
+            /* Répondu plus tard ; la demande précédente sur la voie d'abord */
+            const uint32_t older = ctx->pending_ticket[ctx->deferred];
+            if (older != 0 && older != cmd.ticket) store_result(ctx, older, ESP_ERR_INVALID_STATE);
+            ctx->pending_ticket[ctx->deferred] = cmd.ticket;
         } else {
             store_result(ctx, cmd.ticket, result);
         }

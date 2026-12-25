@@ -12,7 +12,7 @@ CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 
 # Services GATT BMU (3 services : Battery/System/Control)
-# main.cpp:520 appelle bmu_ble_set_nb_ina() sans garde → composant requis
+# main.cpp appelle bmu_ble_set_nb_ina() sans garde → composant requis
 CONFIG_BMU_BLE_ENABLED=y
 
 # Version firmware exposée via Kconfig (lue par bmu_ble_system_svc.cpp:99)
