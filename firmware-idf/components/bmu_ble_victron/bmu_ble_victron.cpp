@@ -14,6 +14,7 @@
 #if CONFIG_BMU_VICTRON_BLE_ENABLED
 
 #include "bmu_ble_victron.h"
+#include "bmu_ble.h"
 #include "bmu_vedirect.h"
 #include "bmu_config.h"
 #include "bmu_protection.h"
@@ -88,18 +89,18 @@ static int build_battery_adv(uint8_t *buf, size_t buf_len)
     }
     float avg_v = avg_mv / 1000.0f;
 
-    /* SOC estimation */
-    float v_min = 24.0f;  /* CONFIG_BMU_VRM_SOC_V_MIN / 1000 */
-    float v_max = 28.8f;  /* CONFIG_BMU_VRM_SOC_V_MAX / 1000 */
+    /* Charge estimée sur la tension, entre les deux coupures du profil de
+     * chimie compilé (comme la caractéristique 0x13 du service SmartShunt) */
+    const float v_min = BMU_MIN_VOLTAGE_MV / 1000.0f;
+    const float v_max = BMU_MAX_VOLTAGE_MV / 1000.0f;
     float soc = (avg_v - v_min) / (v_max - v_min) * 100.0f;
     if (soc < 0) soc = 0;
     if (soc > 100) soc = 100;
 
     /* Sum Ah */
-    float sum_ah_c = 0, sum_ah_d = 0;
+    float sum_ah_d = 0;
     int nb = s_nb_ina > 16 ? 16 : s_nb_ina;
     for (int i = 0; i < nb; i++) {
-        sum_ah_c += bmu_battery_manager_get_ah_charge(s_mgr, i);
         sum_ah_d += bmu_battery_manager_get_ah_discharge(s_mgr, i);
     }
 
@@ -107,7 +108,10 @@ static int build_battery_adv(uint8_t *buf, size_t buf_len)
      * remaining_ah(u16 0.1Ah), voltage(u16 0.01V), current(i16 0.1A),
      * soc(u16 0.1%), consumed_ah(u16 0.1Ah) */
     uint8_t plain[10];
-    uint16_t remaining_ah = (uint16_t)(sum_ah_c * 10.0f);
+    /* Le firmware ne connaît la capacité d'aucune batterie : les Ah restants
+     * sont « non disponibles » (0xFFFF, comme l'autonomie du service
+     * SmartShunt). Les Ah chargés ne sont pas des Ah restants. */
+    uint16_t remaining_ah = 0xFFFF;
     uint16_t voltage = (uint16_t)(avg_v * 100.0f);
     int16_t current = (int16_t)(total_i * 10.0f);
     uint16_t soc_u16 = (uint16_t)(soc * 10.0f);
@@ -214,20 +218,16 @@ static void adv_rotate_cb(void *arg)
     }
     s_adv_counter++;
 
-    /* Build adv fields with device name + Victron MFR data */
-    static char s_adv_name[24];
-    if (s_adv_name[0] == '\0') {
-        snprintf(s_adv_name, sizeof(s_adv_name), "KXKM-BMU-%s",
-                 bmu_config_get_device_name());
-    }
+    /* Build adv fields with device name + Victron MFR data.
+     * Adv PDU max = 31 bytes. flags(3) + mfr(2+18=20) = 23. Name budget = 8,
+     * dont 6 octets de nom : « K-XXXX », toujours propre au boîtier. */
+    char adv_name[7];
+    bmu_ble_compose_name(adv_name, sizeof(adv_name), sizeof(adv_name) - 1);
 
     struct ble_hs_adv_fields fields = {};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    /* Adv PDU max = 31 bytes. flags(3) + mfr(2+18=20) = 23. Name budget = 8 */
-    uint8_t name_len = strlen(s_adv_name);
-    if (name_len > 6) name_len = 6; /* truncate to fit */
-    fields.name = (const uint8_t *)s_adv_name;
-    fields.name_len = name_len;
+    fields.name = (const uint8_t *)adv_name;
+    fields.name_len = strlen(adv_name);
     fields.name_is_complete = 0; /* shortened */
     fields.mfg_data = mfr_data;
     fields.mfg_data_len = (uint8_t)mfr_len;

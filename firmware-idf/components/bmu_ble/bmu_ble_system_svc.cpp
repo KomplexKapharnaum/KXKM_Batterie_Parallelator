@@ -168,39 +168,12 @@ static int system_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
 }
 
 /* ── Timer notification 10s (heap + solar) ───────────────────────── */
+/* La pile envoie aux seuls liens abonnés, avec la valeur du rappel de lecture. */
 static void sys_notify_timer_cb(void *arg)
 {
-    /* Notify Heap */
-    if (s_heap_val_handle != 0) {
-        uint32_t heap = (uint32_t)esp_get_free_heap_size();
-        struct os_mbuf *om = ble_hs_mbuf_from_flat(&heap, sizeof(heap));
-        if (om) {
-            ble_gatts_notify_custom(0xFFFF, s_heap_val_handle, om);
-        }
-    }
-
-    /* Notify Solar */
-    if (s_solar_val_handle != 0) {
-        const bmu_vedirect_data_t *vd = bmu_vedirect_get_data();
-        ble_solar_char_t solar;
-        if (vd && bmu_vedirect_is_connected()) {
-            solar.battery_voltage_mv = (int16_t)(vd->battery_voltage_v * 1000.0f);
-            solar.battery_current_ma = (int16_t)(vd->battery_current_a * 1000.0f);
-            solar.panel_voltage_mv   = (uint16_t)(vd->panel_voltage_v * 1000.0f);
-            solar.panel_power_w      = vd->panel_power_w;
-            solar.charge_state       = vd->charge_state;
-            solar.error_code         = vd->error_code;
-            solar.yield_today_wh     = vd->yield_today_wh;
-            solar.valid              = 1;
-        } else {
-            memset(&solar, 0, sizeof(solar));
-            solar.valid = 0;
-        }
-        struct os_mbuf *om = ble_hs_mbuf_from_flat(&solar, sizeof(solar));
-        if (om) {
-            ble_gatts_notify_custom(0xFFFF, s_solar_val_handle, om);
-        }
-    }
+    (void)arg;
+    if (s_heap_val_handle != 0) ble_gatts_chr_updated(s_heap_val_handle);
+    if (s_solar_val_handle != 0) ble_gatts_chr_updated(s_solar_val_handle);
 }
 
 void bmu_ble_system_notify_start(void)

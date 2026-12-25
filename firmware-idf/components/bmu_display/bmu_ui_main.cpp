@@ -83,7 +83,9 @@ void bmu_ui_main_create(lv_obj_t *parent, bmu_ui_ctx_t *ctx)
     /* ── Top bar ligne 1 : nom appareil + dots connexion ───────────── */
 
     s_device_name_label = lv_label_create(parent);
-    lv_label_set_text_fmt(s_device_name_label, LV_SYMBOL_CHARGE " %s", bmu_config_get_device_name());
+    char ble_name[32]; /* le nom annoncé, propre à ce boîtier */
+    bmu_ble_compose_name(ble_name, sizeof(ble_name), 26);
+    lv_label_set_text_fmt(s_device_name_label, LV_SYMBOL_CHARGE " %s", ble_name);
     lv_obj_set_style_text_color(s_device_name_label, UI_COLOR_INFO, 0);
     lv_obj_set_style_text_font(s_device_name_label, &lv_font_montserrat_14, 0);
     lv_obj_align(s_device_name_label, LV_ALIGN_TOP_LEFT, 4, 2);

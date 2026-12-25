@@ -73,6 +73,30 @@ typedef enum {
     BMU_CUT_RINT,           /**< Ouverture voulue pour une mesure */
 } bmu_cut_cause_t;
 
+// ── Motif du refus d'une commande : diagnostic publié, aucune décision ──
+typedef enum {
+    BMU_REFUSAL_NONE = 0,
+    BMU_REFUSAL_ERROR,            /**< Voie en ERROR */
+    BMU_REFUSAL_LOCKED,           /**< LOCKED ou compteur dépassé */
+    BMU_REFUSAL_FLEET_OVERLOAD,
+    BMU_REFUSAL_STORE_LOST,       /**< Mémoire des verrous perdue */
+    BMU_REFUSAL_TOPOLOGY,         /**< Topologie invalide ou voie absente */
+    BMU_REFUSAL_VOLTAGE_RANGE,
+    BMU_REFUSAL_BUS_GAP,          /**< Écart au bus hors fenêtre */
+    BMU_REFUSAL_RECONNECT_DELAY,
+    BMU_REFUSAL_SET_ASIDE,        /**< Voie écartée */
+    BMU_REFUSAL_HOLD,             /**< Maintien du hotplug */
+    BMU_REFUSAL_RINT_BUSY,
+    BMU_REFUSAL_STRAY,            /**< Voie passante présente */
+    BMU_REFUSAL_RATE_LIMIT,       /**< Débit de commandes dépassé (BLE) */
+    BMU_REFUSAL_NOTHING_CONCERNED,
+    BMU_REFUSAL_UNKNOWN,
+    BMU_REFUSAL_CURRENT_RANGE,
+    BMU_REFUSAL_INVALID_REQUEST,  /**< Voie inconnue ou commande non prise en charge */
+} bmu_refusal_t;
+
+#define BMU_REFUSAL_NO_CHANNEL 0xFF
+
 // ── Device health ──
 typedef struct {
     uint8_t score;          // 0-100

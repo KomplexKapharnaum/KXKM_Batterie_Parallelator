@@ -455,6 +455,21 @@ esp_err_t bmu_ble_forget_all_start(void)
     return ESP_OK;
 }
 
+/* Lecture seule, publiée sans appairage : ni code, ni adresse. */
+void bmu_ble_get_pairing_public(bmu_ble_pairing_public_t *out)
+{
+    *out = {};
+    out->capacity = CONFIG_BT_NIMBLE_MAX_BONDS;
+    if (!s_started.load()) return;
+    portENTER_CRITICAL(&s_sec_mux);
+    const int64_t now = now_ms();
+    out->window_open = ble_window_is_open(&s_window, now);
+    out->window_remaining_s = (uint16_t)ble_window_remaining_s(&s_window, now);
+    out->failures = s_window.failures;
+    portEXIT_CRITICAL(&s_sec_mux);
+    out->bonds = bond_count();
+}
+
 bool bmu_ble_switch_rate_ok(uint16_t conn_handle, bool on)
 {
     portENTER_CRITICAL(&s_sec_mux);
@@ -561,8 +576,8 @@ static void start_advertising(void)
     adv_params.itvl_max  = BLE_GAP_ADV_ITVL_MS(100);/* 100 ms */
 
     /* Advertising data : flags + nom (inclut le device name pour multi-BMU) */
-    static char ble_name[32];
-    snprintf(ble_name, sizeof(ble_name), "KXKM-BMU-%s", CONFIG_BMU_DEVICE_NAME);
+    static char ble_name[BLE_NAME_SIZE];
+    bmu_ble_compose_name(ble_name, sizeof(ble_name), BLE_NAME_MAX);
     struct ble_hs_adv_fields fields = {};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
     fields.name = (const uint8_t *)ble_name;
@@ -593,7 +608,7 @@ static void start_advertising(void)
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         ESP_LOGE(TAG, "ble_gap_adv_start: rc=%d", rc);
     } else {
-        ESP_LOGI(TAG, "Advertising demarre: '%s'", CONFIG_BMU_BLE_DEVICE_NAME);
+        ESP_LOGI(TAG, "Advertising demarre: '%s'", ble_name);
     }
 }
 
@@ -612,6 +627,7 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
                 bmu_ble_battery_notify_start();
                 bmu_ble_system_notify_start();
                 bmu_ble_victron_gatt_notify_start();
+                bmu_ble_park_notify_start();
             }
 
             const uint16_t conn = event->connect.conn_handle;
@@ -654,6 +670,7 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
                            now_ms());
         ble_link_remove(&s_links, event->disconnect.conn.conn_handle);
         portEXIT_CRITICAL(&s_sec_mux);
+        bmu_ble_control_on_disconnect(event->disconnect.conn.conn_handle);
         bond_settle(event->disconnect.conn.conn_handle, true);
         s_connected_count.fetch_sub(1);
         ESP_LOGI(TAG, "Client deconnecte (reason=0x%02x, total=%d)",
@@ -665,6 +682,7 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
             bmu_ble_battery_notify_stop();
             bmu_ble_system_notify_stop();
             bmu_ble_victron_gatt_notify_stop();
+            bmu_ble_park_notify_stop();
         }
 
         start_advertising();
@@ -743,6 +761,9 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
                  event->subscribe.conn_handle,
                  event->subscribe.attr_handle,
                  event->subscribe.cur_notify);
+        bmu_ble_control_on_subscribe(event->subscribe.conn_handle,
+                                     event->subscribe.attr_handle,
+                                     event->subscribe.cur_notify);
         return 0;
 
     default:
@@ -841,14 +862,14 @@ esp_err_t bmu_ble_init(bmu_protection_ctx_t *prot,
     ble_svc_gap_init();
     ble_svc_gatt_init();
     {
-        char gap_name[32];
-        snprintf(gap_name, sizeof(gap_name), "KXKM-BMU-%s", CONFIG_BMU_DEVICE_NAME);
+        char gap_name[BLE_NAME_SIZE];
+        bmu_ble_compose_name(gap_name, sizeof(gap_name), BLE_NAME_MAX);
         ble_svc_gap_device_name_set(gap_name);
     }
 
     /* 5. Construire et enregistrer la table GATT unifiee */
     /* NimBLE attend un tableau termine par un element {0} */
-    static struct ble_gatt_svc_def gatt_svcs[5]; /* 4 services max + terminateur */
+    static struct ble_gatt_svc_def gatt_svcs[6]; /* 5 services max + terminateur */
     int svc_idx = 0;
 
     const struct ble_gatt_svc_def *batt_svc = bmu_ble_battery_svc_defs();
@@ -865,6 +886,9 @@ esp_err_t bmu_ble_init(bmu_protection_ctx_t *prot,
         gatt_svcs[svc_idx++] = vic_svc[0];
     }
 #endif
+
+    /* Toujours en dernier : les handles des services précédents ne bougent pas */
+    gatt_svcs[svc_idx++] = bmu_ble_park_svc_defs()[0];
 
     memset(&gatt_svcs[svc_idx], 0, sizeof(struct ble_gatt_svc_def));
 

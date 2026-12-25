@@ -1343,9 +1343,12 @@ bool bmu_protection_fleet_overload(const bmu_protection_ctx_t *ctx)
 esp_err_t bmu_protection_ack_overload(bmu_protection_ctx_t *ctx)
 {
     if (!ctx->fleet_overload) return ESP_ERR_INVALID_STATE;
-    /* Cause encore là : une voie porte toujours plus que le seuil */
+    /* Cause encore là : une voie commandée porte toujours plus que le seuil.
+     * Une voie passante hors commande n'est pas jugée : le firmware ne peut pas
+     * l'ouvrir, et la refuser ici interdirait aussi tout ON manuel. */
     for (int i = 0; i < ctx->nb_ina; i++) {
-        if (ctx->meas_ok[i] && !is_current_in_range(ctx->battery_currents[i])) {
+        if (ctx->meas_ok[i] && !ctx->stray_current[i] &&
+            !is_current_in_range(ctx->battery_currents[i])) {
             return ESP_ERR_INVALID_STATE;
         }
     }
@@ -1479,12 +1482,120 @@ bool bmu_protection_get_count(bmu_protection_ctx_t *ctx, uint32_t ticket, int *c
     return done;
 }
 
-static void store_result(bmu_protection_ctx_t *ctx, uint32_t ticket, esp_err_t result)
+/* ── Motif d'un refus ──────────────────────────────────────────────
+ * Diagnostic seulement : relit, dans la tâche de protection et sans rien
+ * modifier, les conditions de channel_ready() dans le même ordre. Aucune
+ * décision ne s'en sert. */
+static bmu_refusal_t channel_refusal(const bmu_protection_ctx_t *ctx, int idx)
+{
+    if (!ctx->store_ok) return BMU_REFUSAL_STORE_LOST;
+    if (ctx->fleet_overload) return BMU_REFUSAL_FLEET_OVERLOAD;
+    if (ctx->error_latched[idx]) return BMU_REFUSAL_ERROR;
+    if (ctx->locked[idx] || ctx->nb_switch[idx] > BMU_NB_SWITCH_MAX) return BMU_REFUSAL_LOCKED;
+    if (ctx->close_fail[idx] >= BMU_CLOSE_FAIL_MAX) return BMU_REFUSAL_SET_ASIDE;
+    if (ctx->rint_open[idx]) return BMU_REFUSAL_RINT_BUSY;
+    if (ctx->channel_hold[idx]) return BMU_REFUSAL_HOLD;
+    if (!bmu_protection_channel_present(ctx, idx) || !bmu_protection_topology_ok(ctx)) {
+        return BMU_REFUSAL_TOPOLOGY;
+    }
+    if (!ctx->meas_ok[idx]) return BMU_REFUSAL_UNKNOWN;
+    if (!is_voltage_in_range(ctx->battery_voltages[idx])) return BMU_REFUSAL_VOLTAGE_RANGE;
+    if (!is_current_in_range(ctx->battery_currents[idx])) return BMU_REFUSAL_CURRENT_RANGE;
+    if (!bmu_i2c_health_can_reconnect(&ctx->ina_health[idx]) || ctx->off_unconfirmed[idx]) {
+        return BMU_REFUSAL_UNKNOWN;
+    }
+    if (ctx->cut_seen[idx] && now_ms() - ctx->cut_time_ms[idx] <= BMU_RECONNECT_DELAY_MS) {
+        return BMU_REFUSAL_RECONNECT_DELAY;
+    }
+    /* Seul un ON de l'opérateur passe une voie passante */
+    if (any_stray(ctx) && !(ctx->explicit_mask & (1u << idx)) &&
+        (ctx->pending_mask & (1u << idx))) {
+        return BMU_REFUSAL_STRAY;
+    }
+    if (reference_check(ctx, ctx->battery_voltages[idx]) != ESP_OK) return BMU_REFUSAL_BUS_GAP;
+    return BMU_REFUSAL_UNKNOWN;
+}
+
+static bmu_refusal_t command_refusal(const bmu_protection_ctx_t *ctx, const bmu_cmd_t *cmd,
+                                     esp_err_t result, uint8_t *channel)
+{
+    const int idx = cmd->payload.web_switch.battery_idx;
+    *channel = BMU_REFUSAL_NO_CHANNEL;
+    if (result == ESP_OK) return BMU_REFUSAL_NONE;
+
+    switch (cmd->type) {
+    case CMD_WEB_SWITCH:
+    case CMD_RESET:
+    case CMD_CONFIRM_BOARD_REMOVED:
+        *channel = (uint8_t)idx;
+        if (idx >= ctx->nb_ina) return BMU_REFUSAL_INVALID_REQUEST;
+        break;
+    default:
+        break;
+    }
+    if (result == ESP_ERR_TIMEOUT) return BMU_REFUSAL_UNKNOWN; /* périmée */
+
+    switch (cmd->type) {
+    case CMD_WEB_SWITCH:
+        /* OFF non confirmé, ou ON dont la fermeture a échoué : écriture I2C */
+        if (!cmd->payload.web_switch.on || result == ESP_FAIL) return BMU_REFUSAL_UNKNOWN;
+        return channel_refusal(ctx, idx);
+    case CMD_RESET:
+        if (ctx->error_latched[idx]) return BMU_REFUSAL_ERROR;
+        if (ctx->meas_ok[idx] && !is_voltage_in_range(ctx->battery_voltages[idx])) {
+            return BMU_REFUSAL_VOLTAGE_RANGE;
+        }
+        if (ctx->meas_ok[idx] && !is_current_in_range(ctx->battery_currents[idx])) {
+            return BMU_REFUSAL_CURRENT_RANGE;
+        }
+        return BMU_REFUSAL_UNKNOWN;
+    case CMD_UNLOCK_ALL:
+        for (int i = 0; i < ctx->nb_ina; i++) { /* la première restée LOCKED */
+            if (!ctx->locked[i]) continue;
+            bmu_cmd_t one = *cmd;
+            one.type = CMD_RESET;
+            one.payload.web_switch.battery_idx = (uint8_t)i;
+            return command_refusal(ctx, &one, result, channel);
+        }
+        return BMU_REFUSAL_UNKNOWN;
+    case CMD_CONFIRM_BOARD_REMOVED: /* la carte répond : pas de carte perdue */
+        return BMU_REFUSAL_NOTHING_CONCERNED;
+    case CMD_RESET_STORE:
+        return result == ESP_ERR_INVALID_STATE ? BMU_REFUSAL_NOTHING_CONCERNED
+                                               : BMU_REFUSAL_STORE_LOST;
+    case CMD_CHARGE_FLEET:
+        if (result == ESP_ERR_NOT_ALLOWED) return BMU_REFUSAL_FLEET_OVERLOAD;
+        if (result == ESP_ERR_NOT_FOUND) return BMU_REFUSAL_NOTHING_CONCERNED;
+        return !ctx->store_ok ? BMU_REFUSAL_STORE_LOST : BMU_REFUSAL_TOPOLOGY;
+    default:
+        return BMU_REFUSAL_UNKNOWN;
+    }
+}
+
+bool bmu_protection_get_refusal(bmu_protection_ctx_t *ctx, uint32_t ticket,
+                                bmu_refusal_t *cause, uint8_t *channel)
+{
+    bool done = false;
+    if (ticket != 0 && xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (ctx->results[ticket % BMU_CMD_RESULTS].ticket == ticket) {
+            *cause = (bmu_refusal_t)ctx->results[ticket % BMU_CMD_RESULTS].refusal;
+            *channel = ctx->results[ticket % BMU_CMD_RESULTS].refusal_channel;
+            done = true;
+        }
+        xSemaphoreGive(ctx->state_mutex);
+    }
+    return done;
+}
+
+static void store_result(bmu_protection_ctx_t *ctx, uint32_t ticket, esp_err_t result,
+                         bmu_refusal_t refusal, uint8_t channel)
 {
     if (ticket != 0 && xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         ctx->results[ticket % BMU_CMD_RESULTS].ticket = ticket;
         ctx->results[ticket % BMU_CMD_RESULTS].result = result;
         ctx->results[ticket % BMU_CMD_RESULTS].count = ctx->command_count;
+        ctx->results[ticket % BMU_CMD_RESULTS].refusal = (uint8_t)refusal;
+        ctx->results[ticket % BMU_CMD_RESULTS].refusal_channel = channel;
         xSemaphoreGive(ctx->state_mutex);
     }
 }
@@ -1496,7 +1607,11 @@ static void drop_pending(bmu_protection_ctx_t *ctx, int idx, esp_err_t result)
         ctx->return_required[idx] = true;
     }
     ctx->pending_was_return &= ~(1u << idx);
-    store_result(ctx, ctx->pending_ticket[idx], result);
+    store_result(ctx, ctx->pending_ticket[idx], result,
+                 result == ESP_OK ? BMU_REFUSAL_NONE
+                 : (result == ESP_ERR_INVALID_STATE || result == ESP_ERR_NOT_ALLOWED)
+                     ? channel_refusal(ctx, idx) : BMU_REFUSAL_UNKNOWN,
+                 (uint8_t)idx);
     ctx->pending_ticket[idx] = 0;
     ctx->pending_mask &= ~(1u << idx);
     ctx->explicit_mask &= ~(1u << idx);
@@ -1914,10 +2029,15 @@ void bmu_protection_process_commands(bmu_protection_ctx_t *ctx) {
         if (ctx->deferred >= 0) {
             /* Répondu plus tard ; la demande précédente sur la voie d'abord */
             const uint32_t older = ctx->pending_ticket[ctx->deferred];
-            if (older != 0 && older != cmd.ticket) store_result(ctx, older, ESP_ERR_INVALID_STATE);
+            if (older != 0 && older != cmd.ticket) {
+                store_result(ctx, older, ESP_ERR_INVALID_STATE, BMU_REFUSAL_UNKNOWN,
+                             (uint8_t)ctx->deferred); /* remplacée */
+            }
             ctx->pending_ticket[ctx->deferred] = cmd.ticket;
         } else {
-            store_result(ctx, cmd.ticket, result);
+            uint8_t channel = BMU_REFUSAL_NO_CHANNEL;
+            const bmu_refusal_t refusal = command_refusal(ctx, &cmd, result, &channel);
+            store_result(ctx, cmd.ticket, result, refusal, channel);
         }
     }
     ctx->command_count = 0;

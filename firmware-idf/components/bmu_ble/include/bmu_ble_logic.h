@@ -13,6 +13,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #define BLE_LOGIC_MAX_LINKS     5
 /** Délai de procédure SMP : au-delà, le code affiché n'est plus utilisable. */
@@ -23,6 +24,41 @@
 /** Durée d'affichage de ce blocage à l'écran. */
 #define BLE_PAIRING_BLOCKED_MS  60000
 #define BLE_KEY_SIZE            16
+
+/* ── Nom annoncé ─────────────────────────────────────────────────── */
+
+/** 31 octets d'annonce moins les drapeaux (3) et l'en-tête du nom (2). */
+#define BLE_NAME_MAX      26
+#define BLE_NAME_SIZE     (BLE_NAME_MAX + 1)
+/** « -XXXX » : deux derniers octets de l'adresse de la puce. */
+#define BLE_NAME_SUFFIX   5
+
+/**
+ * « KXKM-BMU-<nom>-XXXX », unique par boîtier. Au-delà de max_len (au moins
+ * BLE_NAME_SUFFIX + 1), le début est tronqué et le suffixe reste entier.
+ */
+static inline void ble_adv_name(char *out, size_t size, const char *device,
+                                const uint8_t mac[6], size_t max_len)
+{
+    if (size == 0) return;
+    /* Copies bornées plutôt que snprintf : la troncature est voulue */
+    char head[64] = "KXKM-BMU-";
+    strncat(head, device != 0 ? device : "", sizeof(head) - strlen(head) - 1);
+    size_t keep = max_len > BLE_NAME_SUFFIX ? max_len - BLE_NAME_SUFFIX : 0;
+    if (strlen(head) > keep) head[keep] = '\0';
+    for (size_t n = strlen(head); n > 0 && head[n - 1] == '-'; n--) head[n - 1] = '\0';
+
+    static const char HEX[] = "0123456789ABCDEF";
+    const char suffix[BLE_NAME_SUFFIX + 1] = {
+        '-', HEX[mac[4] >> 4], HEX[mac[4] & 15], HEX[mac[5] >> 4], HEX[mac[5] & 15], '\0'};
+    size_t used = strlen(head);
+    if (used > size - 1) used = size - 1;
+    memcpy(out, head, used);
+    size_t tail = BLE_NAME_SUFFIX;
+    if (tail > size - 1 - used) tail = size - 1 - used;
+    memcpy(out + used, suffix, tail);
+    out[used + tail] = '\0';
+}
 
 /* ── Fenêtre d'appairage (fermée par défaut) ─────────────────────── */
 
@@ -367,6 +403,35 @@ static inline void ble_interval_mark(ble_interval_t *i, int64_t now_ms)
 {
     i->seen = true;
     i->last_ms = now_ms;
+}
+
+/* ── Abonnés au statut de commande ───────────────────────────────── */
+
+typedef struct {
+    bool     used[BLE_LOGIC_MAX_LINKS];
+    uint16_t conn[BLE_LOGIC_MAX_LINKS];
+} ble_subs_t;
+
+static inline bool ble_subs_has(const ble_subs_t *s, uint16_t conn)
+{
+    for (int i = 0; i < BLE_LOGIC_MAX_LINKS; i++) {
+        if (s->used[i] && s->conn[i] == conn) return true;
+    }
+    return false;
+}
+
+static inline void ble_subs_set(ble_subs_t *s, uint16_t conn, bool subscribed)
+{
+    for (int i = 0; i < BLE_LOGIC_MAX_LINKS; i++) {
+        if (s->used[i] && s->conn[i] == conn) s->used[i] = false;
+    }
+    for (int i = 0; subscribed && i < BLE_LOGIC_MAX_LINKS; i++) {
+        if (!s->used[i]) {
+            s->used[i] = true;
+            s->conn[i] = conn;
+            return;
+        }
+    }
 }
 
 /* ── Stockage des liaisons ───────────────────────────────────────── */

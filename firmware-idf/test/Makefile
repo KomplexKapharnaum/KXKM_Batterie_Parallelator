@@ -1,6 +1,7 @@
 # Host-compiled Unity tests for the ESP-IDF firmware.
 #   make ci     full rebuild, every suite, both chemistry profiles
 #   make all    every suite, default profile (incremental)
+#   make frames rewrite frames/ble_frames_v1.json (BLE protocol change)
 
 CC       ?= cc
 CXX      ?= g++
@@ -20,18 +21,18 @@ SHA256   := $(shell command -v sha256sum >/dev/null 2>&1 && echo sha256sum || ec
 
 SUITES = test_overcurrent test_security test_soh_features test_health_score test_snapshot test_rint \
          test_vedirect_parser test_victron_scan test_ble_victron test_victron_gatt test_ble_soh \
-         test_config_labels test_i2c_bitbang
+         test_config_labels test_i2c_bitbang test_ble_notify test_ble_frames
 BINS     = $(addprefix $(BUILD)/,$(SUITES))
 LIFEPO4  = $(BUILD)/test_overcurrent_lifepo4
 RUN_BINS = $(BINS)
 
-.PHONY: all ci run lifepo4 clean unity check_suites
+.PHONY: all ci run lifepo4 frames clean unity check_suites
 
 all: run
 
 # -B rebuilds every target, so an old build/ cannot give a stale green.
 ci:
-	$(MAKE) -B run RUN_BINS="$(BINS) $(LIFEPO4)"
+	$(MAKE) -B run RUN_BINS="$(BINS) $(LIFEPO4) $(VIC_LIFEPO4)"
 
 # A test_* directory that is not listed in SUITES would be silently skipped.
 check_suites:
@@ -127,6 +128,32 @@ IO_SUITES = test_vedirect_parser test_victron_scan test_ble_victron test_victron
 $(addprefix $(BUILD)/,$(IO_SUITES)): $(BUILD)/%: $(OC_GEN)/bmu_kconfig.h
 	$(CXX) $(CXXFLAGS) $(SAN) -Wno-missing-field-initializers -Wno-unused-parameter -DTEST_OUT_DIR='"$(BUILD)"' $(UNITY_INC) \
 		-Istubs_io $(BASE_INC) -o $@ $*/main/$*.cpp $(UNITY_SRC)
+
+# ── BLE services: production files compiled one by one ───────────
+BLE_DEFS = -DCONFIG_BMU_BLE_ENABLED=1 -DCONFIG_BMU_BLE_SOH_ENABLED=1 -DCONFIG_BMU_RINT_ENABLED=1 \
+	-DCONFIG_BMU_BLE_RINT_MIN_INTERVAL_S=10 -DCONFIG_BMU_VICTRON_GATT_ENABLED=1 \
+	-DCONFIG_BMU_VIC_SCAN_ENABLED=1 -DCONFIG_BMU_VIC_SCAN_MAX_DEVICES=8 -DCONFIG_APP_PROJECT_VER='"2.0.0"'
+BLE_PROD = ../components/bmu_ble/bmu_ble_battery_svc.cpp \
+           ../components/bmu_ble/bmu_ble_system_svc.cpp \
+           ../components/bmu_ble/bmu_ble_control_svc.cpp \
+           ../components/bmu_ble/bmu_ble_park_svc.cpp \
+           ../components/bmu_ble_victron_gatt/bmu_ble_victron_gatt.cpp
+BLE_SUITES = test_ble_notify test_ble_frames
+$(addprefix $(BUILD)/,$(BLE_SUITES)): $(BUILD)/%: $(OC_GEN)/bmu_kconfig.h
+	$(CXX) $(CXXFLAGS) $(SAN) -Wno-missing-field-initializers -Wno-unused-parameter $(BLE_DEFS) \
+		$(UNITY_INC) -Istubs_io $(BASE_INC) -I../components/bmu_ble/include \
+		-I../components/bmu_display/include -DTEST_OUT_DIR='"$(BUILD)"' \
+		-o $@ $*/main/$*.cpp $(BLE_PROD) $(UNITY_SRC)
+
+# Rewrites the versioned BLE reference frames after a deliberate change.
+frames: $(BUILD)/test_ble_frames
+	FRAMES_WRITE=1 ./$(BUILD)/test_ble_frames
+
+# The advertised state of charge depends on the chemistry profile.
+VIC_LIFEPO4 = $(BUILD)/test_ble_victron_lifepo4
+$(VIC_LIFEPO4): test_ble_victron/main/test_ble_victron.cpp $(ALL_DEPS) $(OC_GEN)/bmu_kconfig.h | unity
+	$(CXX) $(CXXFLAGS) $(SAN) -Wno-missing-field-initializers -Wno-unused-parameter $(UNITY_INC) \
+		-DBMU_TEST_CHOIX_FORCE -DCONFIG_BMU_CHEMISTRY_LIFEPO4_8S=1 -Istubs_io $(BASE_INC) -o $@ $< $(UNITY_SRC)
 
 # The bit-bang driver is C: compiled as C, then linked with the test.
 BB_DEFS = -DCONFIG_BMU_I2C_BB_ENABLED=1

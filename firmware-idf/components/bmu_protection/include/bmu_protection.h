@@ -76,6 +76,8 @@ typedef struct {
         uint32_t          ticket;
         esp_err_t         result;
         int               count;
+        uint8_t           refusal;         /**< bmu_refusal_t, diagnostic */
+        uint8_t           refusal_channel; /**< BMU_REFUSAL_NO_CHANNEL sinon */
     } results[BMU_CMD_RESULTS];
     bmu_battery_state_t   battery_state[BMU_MAX_BATTERIES];
     uint8_t               imbalance_count[BMU_MAX_BATTERIES]; /**< Consecutive imbalance cycles */
@@ -257,6 +259,11 @@ esp_err_t bmu_protection_post(bmu_protection_ctx_t *ctx, bmu_cmd_type_t type,
 
 /** Vrai quand la commande a été exécutée ; son résultat est dans *out. */
 bool bmu_protection_get_result(bmu_protection_ctx_t *ctx, uint32_t ticket, esp_err_t *out);
+
+/** Motif du refus d'une commande exécutée et voie concernée, relevés au
+ *  moment de la réponse. N'entre dans aucune décision. */
+bool bmu_protection_get_refusal(bmu_protection_ctx_t *ctx, uint32_t ticket,
+                                bmu_refusal_t *cause, uint8_t *channel);
 
 /** Attend le résultat d'un ticket. ESP_ERR_NOT_FINISHED si la demande est
  *  toujours en attente (bus ouvert), ESP_ERR_TIMEOUT sinon. */

@@ -628,6 +628,42 @@ static void test_board_pending_removal(void)
     TEST_ASSERT_FALSE(ui_board_pending_removal(false, 0x0)); /* déjà confirmée */
 }
 
+/* ── Nom annoncé, unique par boîtier ─────────────────────────────── */
+static const uint8_t MAC_A[6] = {0x34, 0x85, 0x18, 0x00, 0xD4, 0xE2};
+static const uint8_t MAC_B[6] = {0x34, 0x85, 0x18, 0x00, 0x0A, 0x0B};
+
+void test_name_ends_with_the_chip_suffix(void)
+{
+    char a[BLE_NAME_SIZE], b[BLE_NAME_SIZE];
+    ble_adv_name(a, sizeof(a), "k-led1", MAC_A, BLE_NAME_MAX);
+    ble_adv_name(b, sizeof(b), "k-led1", MAC_B, BLE_NAME_MAX);
+    TEST_ASSERT_EQUAL_STRING("KXKM-BMU-k-led1-D4E2", a);
+    TEST_ASSERT_EQUAL_STRING("KXKM-BMU-k-led1-0A0B", b);
+}
+void test_long_name_is_cut_and_keeps_the_suffix(void)
+{
+    char a[BLE_NAME_SIZE];
+    ble_adv_name(a, sizeof(a), "abcdefghijklmnopqrstuvwxyz012345", MAC_A, BLE_NAME_MAX);
+    TEST_ASSERT_EQUAL_STRING("KXKM-BMU-abcdefghijkl-D4E2", a);
+    TEST_ASSERT_EQUAL(BLE_NAME_MAX, strlen(a));
+    /* drapeaux (3) + en-tête du nom (2) dans 31 octets */
+    TEST_ASSERT_LESS_OR_EQUAL(31 - 3 - 2, strlen(a));
+}
+void test_cut_name_has_no_doubled_dash(void)
+{
+    char a[BLE_NAME_SIZE];
+    ble_adv_name(a, sizeof(a), "abcdefghijk-mn", MAC_A, BLE_NAME_MAX);
+    TEST_ASSERT_EQUAL_STRING("KXKM-BMU-abcdefghijk-D4E2", a);
+    ble_adv_name(a, sizeof(a), "", MAC_A, BLE_NAME_MAX);
+    TEST_ASSERT_EQUAL_STRING("KXKM-BMU-D4E2", a);
+}
+void test_short_slot_still_carries_the_suffix(void)
+{
+    char a[BLE_NAME_SIZE];
+    ble_adv_name(a, sizeof(a), "k-led1", MAC_A, 6);
+    TEST_ASSERT_EQUAL_STRING("K-D4E2", a);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -676,5 +712,9 @@ int main(void)
     RUN_TEST(test_banner_empty_when_healthy);
     RUN_TEST(test_banner_names_each_state);
     RUN_TEST(test_board_pending_removal);
+    RUN_TEST(test_name_ends_with_the_chip_suffix);
+    RUN_TEST(test_long_name_is_cut_and_keeps_the_suffix);
+    RUN_TEST(test_cut_name_has_no_doubled_dash);
+    RUN_TEST(test_short_slot_still_carries_the_suffix);
     return UNITY_END();
 }

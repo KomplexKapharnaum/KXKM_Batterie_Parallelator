@@ -156,7 +156,8 @@ static int soh_result_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         return BLE_ATT_ERR_UNLIKELY;
     }
 
-    uint8_t nb_ina = bmu_ble_get_nb_ina();
+    bmu_protection_ctx_t *prot = bmu_ble_get_prot();
+    uint8_t nb_ina = prot ? prot->nb_ina : bmu_ble_get_nb_ina();
     if (nb_ina > BMU_MAX_BATTERIES) nb_ina = BMU_MAX_BATTERIES; /* clamp défensif */
 
     for (int i = 0; i < nb_ina; i++) {
@@ -190,67 +191,23 @@ static int bal_state_access_cb(uint16_t conn, uint16_t attr,
 #endif /* CONFIG_BMU_BLE_SOH_ENABLED */
 
 /* ── Timer notification 1s ───────────────────────────────────────── */
+/* La pile parcourt les liens, respecte leurs abonnements et lit la valeur par
+ * le rappel de lecture, dans la tâche NimBLE. Une notification au plus par
+ * caractéristique et par période ; tronquée à MTU - 3 octets. */
 static void notify_timer_cb(void *arg)
 {
+    (void)arg;
     /* Utiliser nb_ina dynamique depuis le contexte protection */
     bmu_protection_ctx_t *prot = bmu_ble_get_prot();
     uint8_t nb_ina = prot ? prot->nb_ina : bmu_ble_get_nb_ina();
 
     for (int i = 0; i < nb_ina; i++) {
-        if (s_battery_val_handles[i] == 0) continue;
-
-        ble_battery_char_t payload;
-        build_battery_payload(i, &payload);
-
-        /* Envoyer la notification a tous les clients connectes */
-        struct os_mbuf *om = ble_hs_mbuf_from_flat(&payload, sizeof(payload));
-        if (om) {
-            /* conn_handle = 0xFFFF signifie "tous les clients abonnes" via
-               ble_gatts_notify_custom qui itere les connexions */
-            int rc = ble_gatts_notify_custom(0xFFFF, s_battery_val_handles[i], om);
-            if (rc != 0 && rc != BLE_HS_ENOTCONN) {
-                ESP_LOGD(TAG, "Notify bat[%d] rc=%d", i, rc);
-            }
-        }
+        if (s_battery_val_handles[i] != 0) ble_gatts_chr_updated(s_battery_val_handles[i]);
     }
 
 #if CONFIG_BMU_BLE_SOH_ENABLED
-    /* Notify SOH characteristic (all batteries concatenated) */
-    if (s_soh_val_handle != 0) {
-        struct os_mbuf *om_soh = ble_hs_mbuf_from_flat(NULL, 0);
-        if (om_soh) {
-            bool ok = true;
-            for (int i = 0; i < nb_ina && ok; i++) {
-                ble_soh_char_t soh_payload;
-                build_soh_payload(i, &soh_payload);
-                if (os_mbuf_append(om_soh, &soh_payload, sizeof(soh_payload)) != 0) {
-                    ok = false;
-                }
-            }
-            if (ok) {
-                int rc = ble_gatts_notify_custom(0xFFFF, s_soh_val_handle, om_soh);
-                if (rc != 0 && rc != BLE_HS_ENOTCONN) {
-                    ESP_LOGD(TAG, "Notify SOH rc=%d", rc);
-                }
-            } else {
-                os_mbuf_free_chain(om_soh);
-            }
-        }
-    }
-
-    /* Balancer state notify */
-    if (s_bal_val_handle != 0) {
-        struct os_mbuf *om_bal = ble_hs_mbuf_from_flat(NULL, 0);
-        if (om_bal) {
-            uint8_t nb_bal = nb_ina > 32 ? 32 : nb_ina;
-            os_mbuf_append(om_bal, &nb_bal, 1);
-            for (int i = 0; i < nb_bal; i++) {
-                const ble_balancer_char_t bl = { .flags = balancer_flags(prot, i), .duty_pct = 100 };
-                os_mbuf_append(om_bal, &bl, sizeof(bl));
-            }
-            ble_gatts_notify_custom(0xFFFF, s_bal_val_handle, om_bal);
-        }
-    }
+    if (s_soh_val_handle != 0) ble_gatts_chr_updated(s_soh_val_handle);
+    if (s_bal_val_handle != 0) ble_gatts_chr_updated(s_bal_val_handle);
 #endif
 }
 
@@ -372,7 +329,8 @@ static int rint_result_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         return BLE_ATT_ERR_UNLIKELY;
     }
 
-    uint8_t nb_ina = bmu_ble_get_nb_ina();
+    bmu_protection_ctx_t *prot = bmu_ble_get_prot();
+    uint8_t nb_ina = prot ? prot->nb_ina : bmu_ble_get_nb_ina();
     if (nb_ina > BMU_MAX_BATTERIES) nb_ina = BMU_MAX_BATTERIES; /* clamp défensif */
 
     for (int i = 0; i < nb_ina; i++) {

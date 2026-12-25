@@ -29,6 +29,14 @@ esp_err_t bmu_ble_init(bmu_protection_ctx_t *prot,
                         bmu_battery_manager_t *mgr,
                         uint8_t nb_ina);
 
+/**
+ * @brief Nom Bluetooth de ce boîtier, « KXKM-BMU-<nom>-XXXX » (XXXX : adresse
+ *        de la puce), au plus max_len caractères. Le nom d'appareil et
+ *        l'adresse sont relevés au premier appel : un renommage prend effet au
+ *        redémarrage, à l'écran comme dans l'annonce.
+ */
+void bmu_ble_compose_name(char *out, size_t size, size_t max_len);
+
 /** @brief Met a jour le nombre de batteries apres le scan I2C. */
 void bmu_ble_set_nb_ina(uint8_t nb_ina);
 

@@ -134,9 +134,14 @@ static int read_temperature(uint16_t conn, uint16_t attr,
                             struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     (void)conn; (void)attr; (void)arg;
+    /* int16 en 0,01 K : le champ finit à 327,67 K (54,52 °C). Au-delà, saturé
+     * à INT16_MAX (« 54,52 °C ou plus ») ; l'alarme de 60 °C (bit 3 de 0x17)
+     * se lit sur la température réelle. 0 : pas de capteur. */
     int16_t val = 0;
     if (bmu_climate_is_available()) {
-        val = (int16_t)(bmu_climate_get_temperature() * 100.0f + 27315); /* 0.01K */
+        const float ck = bmu_climate_get_temperature() * 100.0f + 27315;
+        if (ck >= INT16_MAX) val = INT16_MAX;
+        else if (ck > 0) val = (int16_t)ck;
     }
     os_mbuf_append(ctxt->om, &val, 2);
     return 0;

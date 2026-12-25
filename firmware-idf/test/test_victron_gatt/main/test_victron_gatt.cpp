@@ -124,6 +124,19 @@ void test_consumed_ah_is_summed_over_all_channels(void)
 }
 void test_time_to_go_reads_unknown(void) { TEST_ASSERT_EQUAL_UINT16(0xFFFF, read_chr(0x15)); }
 void test_temperature_is_in_centikelvin(void) { TEST_ASSERT_EQUAL_UINT16(29815, read_chr(0x16)); }
+/* La caractéristique est un int16 en 0,01 K : saturée à 32767 (54,52 °C). */
+void test_temperature_saturates_above_the_field(void)
+{
+    s_temp = 54.0f;
+    TEST_ASSERT_EQUAL_INT16(32715, (int16_t)read_chr(0x16));
+    const float hot[4] = {54.6f, 60.0f, 85.0f, 125.0f};
+    for (float t : hot) {
+        s_temp = t;
+        TEST_ASSERT_EQUAL_INT16_MESSAGE(32767, (int16_t)read_chr(0x16), "débordement");
+    }
+    s_temp = 60.5f;
+    TEST_ASSERT_EQUAL_HEX16(0x08, read_chr(0x17)); /* l'alarme reste levée */
+}
 void test_temperature_without_sensor_reads_zero(void)
 {
     s_climate = false;
@@ -193,6 +206,7 @@ int main(void)
     RUN_TEST(test_consumed_ah_is_summed_over_all_channels);
     RUN_TEST(test_time_to_go_reads_unknown);
     RUN_TEST(test_temperature_is_in_centikelvin);
+    RUN_TEST(test_temperature_saturates_above_the_field);
     RUN_TEST(test_temperature_without_sensor_reads_zero);
     RUN_TEST(test_no_alarm_in_nominal_state);
     RUN_TEST(test_low_voltage_raises_bit_0);

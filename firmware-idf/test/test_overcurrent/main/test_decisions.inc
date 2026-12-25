@@ -465,6 +465,121 @@ void test_d_screen_says_the_channel_is_forced(void)
     TEST_ASSERT_EQUAL_STRING("Auto suspendue : voie passante", ui_channel_view(&c).cause);
 }
 
+/* ── Acquittement d'une surcharge avec une carte en marche forcée ─── */
+/* Surcharge verrouillée, tout ouvert, puis la voie 2 passe 12 A hors commande. */
+static void overload_then_forced(void)
+{
+    boot_all_closed();
+    unconfirmed_overload();
+    later();
+    ticks(2);
+    for (int i = 0; i < NB_BAT; i++) chip[i].current_a = LIMIT_A + 0.5;
+    tick();
+    TEST_ASSERT_TRUE(bmu_protection_fleet_overload(&prot));
+    for (int i = 0; i < NB_BAT; i++) chip[i].current_a = 0.0;
+    later(); /* ouvertures confirmées, registres à jour */
+    chip[2].current_a = 12.0;
+    spaced(N);
+    TEST_ASSERT_TRUE(prot.stray_current[2]);
+}
+
+void test_d_overload_ack_ignores_the_forced_channel(void)
+{
+    overload_then_forced();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_ack_overload(&prot));
+    TEST_ASSERT_FALSE(bmu_protection_fleet_overload(&prot));
+}
+
+void test_d_overload_ack_still_judges_the_commanded_channels(void)
+{
+    overload_then_forced();
+    chip[0].current_a = LIMIT_A + 0.5; /* commandée, pas déclarée passante */
+    tick();
+    TEST_ASSERT_FALSE(prot.stray_current[0]);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, bmu_protection_ack_overload(&prot));
+    TEST_ASSERT_TRUE(bmu_protection_fleet_overload(&prot));
+}
+
+/* ── Motif publié d'un refus (diagnostic, aucune décision) ────────── */
+/* Voie 0 coupée par l'opérateur, délai passé, les autres fermées. */
+static void refusal_bench(void)
+{
+    setUp();
+    boot_all_closed();
+    wire_queues();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 0, false));
+    later();
+    tick();
+}
+
+static void expect_refusal(bmu_cmd_type_t type, int idx, bool on, bmu_refusal_t cause,
+                           int channel)
+{
+    uint32_t ticket = 0;
+    bmu_refusal_t got = BMU_REFUSAL_NONE;
+    uint8_t got_channel = 0;
+    esp_err_t result = ESP_FAIL;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_post(&prot, type, (uint8_t)idx, on, &ticket));
+    tick();
+    TEST_ASSERT_TRUE(bmu_protection_get_result(&prot, ticket, &result));
+    TEST_ASSERT_TRUE(bmu_protection_get_refusal(&prot, ticket, &got, &got_channel));
+    TEST_ASSERT_EQUAL_MESSAGE(cause == BMU_REFUSAL_NONE, result == ESP_OK, "résultat");
+    TEST_ASSERT_EQUAL(cause, got);
+    TEST_ASSERT_EQUAL_UINT8(channel, got_channel);
+}
+
+#define REFUSED_ON(setup, cause) do { refusal_bench(); setup; \
+        expect_refusal(CMD_WEB_SWITCH, 0, true, cause, 0); \
+        TEST_ASSERT_FALSE(mosfet_on(0)); } while (0)
+
+void test_d_accepted_command_has_no_refusal(void)
+{
+    refusal_bench();
+    expect_refusal(CMD_WEB_SWITCH, 0, true, BMU_REFUSAL_NONE, BMU_REFUSAL_NO_CHANNEL);
+    TEST_ASSERT_TRUE(mosfet_on(0));
+}
+
+void test_d_every_reachable_refusal_is_named(void)
+{
+    REFUSED_ON(prot.error_latched[0] = true, BMU_REFUSAL_ERROR);
+    REFUSED_ON(prot.locked[0] = true, BMU_REFUSAL_LOCKED);
+    REFUSED_ON(prot.fleet_overload = true, BMU_REFUSAL_FLEET_OVERLOAD);
+    REFUSED_ON(prot.store_ok = false, BMU_REFUSAL_STORE_LOST);
+    REFUSED_ON(prot.close_fail[0] = BMU_CLOSE_FAIL_MAX, BMU_REFUSAL_SET_ASIDE);
+    REFUSED_ON(prot.rint_open[0] = true, BMU_REFUSAL_RINT_BUSY);
+    REFUSED_ON(prot.channel_hold[0] = true, BMU_REFUSAL_HOLD);
+    REFUSED_ON(ina[1].ready = false, BMU_REFUSAL_TOPOLOGY);
+    REFUSED_ON(prot.battery_voltages[0] = BMU_MIN_VOLTAGE_MV - 100, BMU_REFUSAL_VOLTAGE_RANGE);
+    REFUSED_ON(prot.battery_currents[0] = (float)LIMIT_A + 1.0f, BMU_REFUSAL_CURRENT_RANGE);
+    REFUSED_ON(prot.battery_voltages[0] = prot.battery_voltages[1] - 1000, BMU_REFUSAL_BUS_GAP);
+    REFUSED_ON(prot.cut_time_ms[0] = fake_us / 1000, BMU_REFUSAL_RECONNECT_DELAY);
+    REFUSED_ON(prot.meas_ok[0] = false, BMU_REFUSAL_UNKNOWN);
+}
+
+void test_d_refusal_cause_of_the_other_commands(void)
+{
+    refusal_bench();
+    expect_refusal(CMD_CHARGE_FLEET, 0, true, BMU_REFUSAL_NOTHING_CONCERNED, 0xFF);
+    expect_refusal(CMD_RESET_STORE, 0, false, BMU_REFUSAL_NOTHING_CONCERNED, 0xFF);
+    expect_refusal(CMD_CONFIRM_BOARD_REMOVED, 0, false, BMU_REFUSAL_NOTHING_CONCERNED, 0);
+    expect_refusal(CMD_WEB_SWITCH, 9, true, BMU_REFUSAL_INVALID_REQUEST, 9);
+    prot.error_latched[2] = true;
+    expect_refusal(CMD_RESET, 2, false, BMU_REFUSAL_ERROR, 2);
+    prot.locked[1] = true;
+    prot.battery_voltages[1] = BMU_MIN_VOLTAGE_MV - 100;
+    expect_refusal(CMD_UNLOCK_ALL, 0, false, BMU_REFUSAL_VOLTAGE_RANGE, 1);
+
+    refusal_bench();
+    prot.fleet_overload = true;
+    expect_refusal(CMD_CHARGE_FLEET, 0, true, BMU_REFUSAL_FLEET_OVERLOAD, 0xFF);
+    refusal_bench();
+    prot.store_ok = false;
+    expect_refusal(CMD_CHARGE_FLEET, 0, true, BMU_REFUSAL_STORE_LOST, 0xFF);
+    refusal_bench();
+    expander.nack_writes = -1;
+    expect_refusal(CMD_WEB_SWITCH, 1, false, BMU_REFUSAL_UNKNOWN, 1); /* OFF non confirmé */
+}
+
 static void run_decision_tests(void)
 {
     RUN_TEST(test_d_short_overvoltage_cuts_without_error);
@@ -489,4 +604,9 @@ static void run_decision_tests(void)
     RUN_TEST(test_d_charge_is_allowed_during_a_forced_channel);
     RUN_TEST(test_d_charge_text);
     RUN_TEST(test_d_screen_says_the_channel_is_forced);
+    RUN_TEST(test_d_overload_ack_ignores_the_forced_channel);
+    RUN_TEST(test_d_overload_ack_still_judges_the_commanded_channels);
+    RUN_TEST(test_d_accepted_command_has_no_refusal);
+    RUN_TEST(test_d_every_reachable_refusal_is_named);
+    RUN_TEST(test_d_refusal_cause_of_the_other_commands);
 }

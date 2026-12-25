@@ -64,7 +64,8 @@ and NimBLE have their own tasks. The task watchdog (15 s) panics and reboots.
   30,000 mV, ERROR on an immediate re-read, whatever the profile.
 - LOCKED after `CONFIG_BMU_NB_SWITCH_MAX` cuts; the counter is cleared after
   `CONFIG_BMU_SWITCH_COUNT_RESET_S` of stable connection.
-- Fleet overload keeps everything open until acknowledged on the screen.
+- Fleet overload keeps everything open until acknowledged on the screen. The
+  acknowledgement judges the commanded channels only, not a forced or stuck one.
 - ERROR, LOCKED, operator OFF and fleet overload persist across reboots
   (NVS namespace `bmu_prot`).
 - One chemistry per fleet, chosen at build time (`menuconfig`, "Chimie du
@@ -141,6 +142,18 @@ partitions of `partitions.csv` are no longer used; the table is unchanged.
 
 ## BLE
 
+Protocol, byte by byte: `docs/ble-protocol.md`; reference frames for the iOS
+application: `test/frames/ble_frames_v1.json`.
+
+- Advertised name, GAP name and screen: `KXKM-BMU-<name>-XXXX`, `XXXX` from the
+  chip Bluetooth MAC (`bmu_ble_compose_name`, taken at boot).
+- Notifications go through `ble_gatts_chr_updated` (subscribers only); the
+  command status is notified to the writing link.
+- Park service 0x0004 (registered last, no handle moves): 0x003C summary,
+  0x003D channels, 0x003E last refusal and pairing state. Published enum values
+  are frozen in `bmu_types/include/bmu_ble_wire.h`.
+- Refusal causes come from `bmu_protection_get_refusal()`, a diagnosis that
+  takes part in no decision.
 - Pairing: LE Secure Connections with a random 6-digit code shown on the BMU
   screen. New pairings are accepted only during the window opened from the
   screen (`CONFIG_BMU_BLE_PAIRING_WINDOW_S`, 60 s). Three failed codes close it.

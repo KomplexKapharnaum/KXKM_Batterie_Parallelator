@@ -17,6 +17,8 @@ typedef struct { ble_uuid_t u; uint8_t value[16]; } ble_uuid128_t;
 #define BLE_GATT_CHR_F_WRITE_AUTHEN  0x2000
 #define BLE_GATT_SVC_TYPE_PRIMARY    1
 #define BLE_ATT_ERR_INVALID_HANDLE          0x01
+#define BLE_ATT_ERR_WRITE_NOT_PERMITTED     0x03
+#define BLE_HS_CONN_HANDLE_NONE             0xffff
 #define BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN  0x0d
 #define BLE_ATT_ERR_UNLIKELY                0x0e
 #define BLE_ATT_ERR_INSUFFICIENT_RES        0x11
@@ -34,6 +36,7 @@ struct ble_gatt_chr_def {
     uint32_t flags;
     uint8_t min_key_size;
     uint16_t *val_handle;
+    const void *cpfd;
 };
 struct ble_gatt_svc_def {
     uint8_t type;
@@ -45,3 +48,5 @@ void ble_gatts_chr_updated(uint16_t handle);
 int ble_gatts_notify_custom(uint16_t conn, uint16_t handle, struct os_mbuf *om);
 struct os_mbuf *ble_hs_mbuf_from_flat(const void *buf, uint16_t len);
 int os_mbuf_free_chain(struct os_mbuf *om);
+int ble_hs_mbuf_to_flat(const struct os_mbuf *om, void *flat, uint16_t max_len,
+                        uint16_t *out_copy_len);
