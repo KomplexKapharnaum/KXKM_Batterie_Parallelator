@@ -115,11 +115,20 @@ static ble_uuid128_t s_soh_result_uuid = BMU_BLE_UUID128_DECLARE(0x3A, 0x00);
 static uint16_t s_soh_val_handle;
 
 /* Balancer state 0x003B — 2 bytes per battery (flags + duty_pct). Équilibreur
- * retiré : valeur neutre, la caractéristique reste lue par l'application iOS. */
+ * retiré : bits 0-1 et duty neutres, la caractéristique reste lue par
+ * l'application iOS. */
 typedef struct __attribute__((packed)) {
-    uint8_t flags;      /* bit0=is_off, bit1=balancing */
+    uint8_t flags;      /* bit0=is_off, bit1=balancing, bit2=voie passante hors commande */
     uint8_t duty_pct;   /* 0-100 */
 } ble_balancer_char_t;
+
+/* Bit libre des flags, ignoré par l'application iOS actuelle. */
+#define BLE_BAL_FLAG_STRAY  0x04
+
+static uint8_t balancer_flags(const bmu_protection_ctx_t *prot, int idx)
+{
+    return (prot != NULL && prot->stray_current[idx]) ? BLE_BAL_FLAG_STRAY : 0;
+}
 
 static ble_uuid128_t s_bal_state_uuid = BMU_BLE_UUID128_DECLARE(0x3B, 0x00);
 static uint16_t s_bal_val_handle = 0;
@@ -172,7 +181,7 @@ static int bal_state_access_cb(uint16_t conn, uint16_t attr,
     if (nb > 32) nb = 32;
     os_mbuf_append(ctxt->om, &nb, 1);
     for (int i = 0; i < nb; i++) {
-        const ble_balancer_char_t b = { .flags = 0, .duty_pct = 100 };
+        const ble_balancer_char_t b = { .flags = balancer_flags(prot, i), .duty_pct = 100 };
         os_mbuf_append(ctxt->om, &b, sizeof(b));
     }
     return 0;
@@ -236,7 +245,7 @@ static void notify_timer_cb(void *arg)
             uint8_t nb_bal = nb_ina > 32 ? 32 : nb_ina;
             os_mbuf_append(om_bal, &nb_bal, 1);
             for (int i = 0; i < nb_bal; i++) {
-                const ble_balancer_char_t bl = { .flags = 0, .duty_pct = 100 };
+                const ble_balancer_char_t bl = { .flags = balancer_flags(prot, i), .duty_pct = 100 };
                 os_mbuf_append(om_bal, &bl, sizeof(bl));
             }
             ble_gatts_notify_custom(0xFFFF, s_bal_val_handle, om_bal);

@@ -61,6 +61,32 @@ and NimBLE have their own tasks. The task watchdog (15 s) panics and reboots.
 - Fleet overload keeps everything open until acknowledged on the screen.
 - ERROR, LOCKED, operator OFF and fleet overload persist across reboots
   (NVS namespace `bmu_prot`).
+- One chemistry per fleet, chosen at build time (`menuconfig`, "Chimie du
+  parc"). The voltage thresholds follow the profile and cannot be edited:
+
+  | Profile | High cut | Low cut | Return after undervoltage |
+  |---------|----------|---------|---------------------------|
+  | Li-ion 7S (default) | 29,400 mV | 24,000 mV | 25,200 mV |
+  | LiFePO4 8S | 29,200 mV | 24,000 mV | 25,600 mV |
+
+- A channel the protection cut for undervoltage reconnects **automatically**
+  only once its open-circuit voltage reaches the return threshold. A manual ON
+  (screen or paired BLE) closes it between the low cut and the return
+  threshold, to charge it, and lifts that requirement; every other closing
+  condition still applies, and going below the low cut cuts it again. The
+  requirement is not persisted: after a reboot, a sensor change or a topology
+  change, a channel above the low cut closes normally. Reconnections still
+  count towards LOCKED.
+- The cause of the last cut is kept per channel in RAM, published in the
+  snapshot, and shown in the channel detail of a latched ERROR when the current
+  measurement is in range (not persisted).
+- Forced or stuck channel: opening commanded and confirmed, yet more than
+  `CONFIG_BMU_STRAY_CURRENT_MA` (500 mA) for `CONFIG_BMU_STRAY_CONFIRM_CYCLES`
+  (5) cycles, released below `CONFIG_BMU_STRAY_RELEASE_MA` (250 mA). Alert only
+  (screen banner, log, bit 2 of the flags of BLE 0x003B, present when
+  `CONFIG_BMU_BLE_SOH_ENABLED`): no cut, no latch. The channel counts as on the
+  bus for the voltage window and in the fleet net current, which opening all
+  channels cannot interrupt.
 - There is no balancer. R_int is measured on demand only (screen or BLE).
 - Screen, BLE and R_int never drive a MOSFET: they go through
   `bmu_protection_request()`.
@@ -143,7 +169,7 @@ partitions of `partitions.csv` are no longer used; the table is unchanged.
 ## Screen
 
 - Alert banner over every tab: fleet overload, latch store lost, lost board
-  awaiting confirmation, pairing in progress, pairing closed or refused. The
+  awaiting confirmation, forced or stuck channels, pairing in progress, pairing closed or refused. The
   pairing code is drawn over everything.
 - Commands are posted without waiting; the result, refusal included, is shown at
   a following refresh. "Forget all devices" runs in its own task.
@@ -158,6 +184,14 @@ partitions of `partitions.csv` are no longer used; the table is unchanged.
 
 - I2C accesses go through `bmu_i2c_lock()` / `bmu_i2c_unlock()`.
 - A failed sensor read is never treated as 0 A.
+- Every pack has its own internal BMS (cell-level protection). The BMU only
+  measures pack voltage and current: it is a second barrier, at fleet level.
+- The hardware forced-on jumper (J3, `/MANUAL_SW`, closes the four channels of
+  a board) bypasses the firmware. The firmware cannot read it nor open those
+  channels; it only reports them, and only when current flows: below the
+  detection threshold a forced or stuck channel is invisible.
+- A channel waiting for its return threshold stays open until its pack voltage
+  rises by itself, the pack is charged, or an operator switches it ON.
 
 ## Anti-patterns
 

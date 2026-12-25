@@ -22,6 +22,7 @@
 #include "bmu_i2c.h"
 #include "bmu_rint.h"
 #include "bmu_battery_manager.h"
+#include "bmu_ui_logic.h"
 #include "bmu_i2c_hotplug.h"
 #include "bmu_climate.h"
 #include "esp_timer.h"
@@ -1542,6 +1543,7 @@ void test_blind_off_retry_is_bounded(void)
 }
 
 #include "test_protection_logique.inc"
+#include "test_chimie_passante.inc"
 
 int main(void)
 {
@@ -1635,5 +1637,6 @@ int main(void)
     RUN_TEST(test_blind_off_answering_board_gets_one_pass);
     RUN_TEST(test_blind_off_retry_is_bounded);
     run_logic_tests();
+    run_chemistry_stray_tests();
     return UNITY_END();
 }

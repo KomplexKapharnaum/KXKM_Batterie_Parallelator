@@ -263,6 +263,11 @@ void test_l5_repeated_manual_on_does_not_lock(void)
 }
 
 /* ── 6. Bornes de tension, sans passer par le filtre de saut ──────── */
+static const double VBUS_LSB_V = 3.125e-3;
+static const double MIN_V = BMU_MIN_VOLTAGE_MV / 1000.0;
+static const double MAX_V = BMU_MAX_VOLTAGE_MV / 1000.0;
+static const double RETURN_V = BMU_RETURN_VOLTAGE_MV / 1000.0;
+
 static void expect_bound(double volts, bmu_battery_state_t state, bool on)
 {
     setUp();
@@ -275,10 +280,12 @@ static void expect_bound(double volts, bmu_battery_state_t state, bool on)
 
 void test_l6_voltage_bounds(void)
 {
-    expect_bound(23.9, BMU_STATE_DISCONNECTED, false);
-    expect_bound(24.1, BMU_STATE_CONNECTED, true);
-    expect_bound(29.9, BMU_STATE_CONNECTED, true);
-    expect_bound(30.1, BMU_STATE_ERROR, false);
+    /* Un LSB de VBUS (3,125 mV) de part et d'autre : le capteur ne rend pas
+     * le millivolt. Le millivolt est vérifié par test_c_closing_bounds. */
+    expect_bound(MIN_V - VBUS_LSB_V, BMU_STATE_DISCONNECTED, false);
+    expect_bound(MIN_V, BMU_STATE_CONNECTED, true);
+    expect_bound(MAX_V, BMU_STATE_CONNECTED, true);
+    expect_bound(MAX_V + VBUS_LSB_V, BMU_STATE_ERROR, false);
     /* revenue à 27 V : la surtension reste verrouillée */
     chip[0].bus_v = 27.0;
     later();

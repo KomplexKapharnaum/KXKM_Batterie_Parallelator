@@ -8,6 +8,7 @@ Unity tests run on the host (Linux/macOS), no hardware. 14 suites.
 cd firmware-idf/test
 make all                    # build and run every suite
 make build/test_overcurrent # build one suite
+make lifepo4                # test_overcurrent with the LiFePO4 8S profile
 ```
 
 ## Suites

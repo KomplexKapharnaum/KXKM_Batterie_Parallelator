@@ -55,6 +55,8 @@ void bmu_ui_read_channel(bmu_protection_ctx_t *prot, int idx, ui_channel_t *out)
     const float i_a = bmu_protection_get_current(prot, idx);
     out->v_in_range = v_mv >= BMU_MIN_VOLTAGE_MV && v_mv <= BMU_MAX_VOLTAGE_MV;
     out->i_in_range = fabsf(i_a) * 1000.0f <= BMU_MAX_CURRENT_MA;
+    out->waiting_return = prot->return_required[idx] && v_mv < BMU_RETURN_VOLTAGE_MV;
+    out->last_cut = prot->cut_cause[idx];
 }
 
 static void read_fleet(bmu_protection_ctx_t *prot, ui_fleet_t *out)
@@ -69,6 +71,9 @@ static void read_fleet(bmu_protection_ctx_t *prot, ui_fleet_t *out)
             if (prot->off_unconfirmed[4 * b + ch]) mask |= 1u << ch;
         }
         if (ui_board_pending_removal(present, mask)) out->lost_boards |= 1u << b;
+    }
+    for (int i = 0; i < prot->nb_ina && i < BMU_MAX_BATTERIES; i++) {
+        if (prot->stray_current[i]) out->stray_channels |= 1u << i;
     }
 }
 
@@ -351,6 +356,7 @@ void bmu_ui_banner_create(void)
     lv_obj_set_style_pad_all(s_banner, 2, 0);
     s_banner_label = lv_label_create(s_banner);
     lv_label_set_text(s_banner_label, "");
+    lv_obj_set_width(s_banner_label, lv_pct(100)); /* lignes longues : à la ligne */
     lv_obj_set_style_text_color(s_banner_label, UI_COLOR_TEXT, 0);
     lv_obj_add_flag(s_banner, LV_OBJ_FLAG_HIDDEN);
 
@@ -423,7 +429,7 @@ void bmu_ui_banner_update(bmu_ui_ctx_t *ctx)
     }
 #endif
 
-    char text[256];
+    char text[384];
     if (ui_banner_text(&fleet, text, sizeof(text))) {
         lv_label_set_text(s_banner_label, text);
         lv_obj_remove_flag(s_banner, LV_OBJ_FLAG_HIDDEN);

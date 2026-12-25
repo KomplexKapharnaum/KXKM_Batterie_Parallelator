@@ -29,6 +29,8 @@ typedef struct {
     bool  fleet_overload;
     bool  v_in_range;      /**< Dernière mesure de tension dans les seuils */
     bool  i_in_range;
+    bool  waiting_return;  /**< Coupée pour sous-tension, sous le seuil de retour */
+    bmu_cut_cause_t last_cut; /**< Cause de la dernière coupure, en RAM */
 } ui_channel_t;
 
 typedef enum {
@@ -44,6 +46,27 @@ typedef struct {
     ui_action_t action;
 } ui_channel_view_t;
 
+/** Libellé de la dernière coupure, NULL si inconnue. */
+static inline const char *ui_cut_cause_text(bmu_cut_cause_t cause)
+{
+    switch (cause) {
+    case BMU_CUT_UNDERVOLTAGE:   return "Coupee : sous-tension";
+    case BMU_CUT_OVERVOLTAGE:    return "Coupee : surtension";
+    case BMU_CUT_OVERCURRENT:    return "Coupee : surintensite";
+    case BMU_CUT_VOLTAGE_JUMP:   return "Coupee : saut de tension";
+    case BMU_CUT_IMBALANCE:      return "Coupee : desequilibre";
+    case BMU_CUT_SENSOR:         return "Coupee : capteur";
+    case BMU_CUT_HOLD:           return "Coupee : capteur ou TCA muet";
+    case BMU_CUT_TOPOLOGY:       return "Coupee : topologie";
+    case BMU_CUT_OPERATOR:       return "Coupee : arret operateur";
+    case BMU_CUT_FLEET_OVERLOAD: return "Coupee : surcharge parc";
+    case BMU_CUT_SWITCH_COUNT:   return "Coupee : trop de coupures";
+    case BMU_CUT_CLOSE_FAILED:   return "Coupee : fermeture non confirmee";
+    case BMU_CUT_RINT:           return "Coupee : mesure R_int";
+    default:                     return 0;
+    }
+}
+
 static inline ui_channel_view_t ui_channel_view(const ui_channel_t *c)
 {
     ui_channel_view_t v = { "COUPEE", "En attente du groupe", UI_ACTION_NONE };
@@ -51,9 +74,10 @@ static inline ui_channel_view_t ui_channel_view(const ui_channel_t *c)
                         : !c->i_in_range ? "Courant hors plage" : 0;
 
     if (c->error_latched || c->state == BMU_STATE_ERROR) {
-        /* La protection ne mémorise pas la cause : seule la mesure actuelle */
+        /* La cause n'est pas persistée : inconnue après un redémarrage */
+        const char *cut = ui_cut_cause_text(c->last_cut);
         v.etat = "ERREUR";
-        v.cause = measure ? measure : "Defaut verrouille, cause non memorisee";
+        v.cause = measure ? measure : cut ? cut : "Defaut verrouille, cause non memorisee";
         v.action = UI_ACTION_ACK;
     } else if (c->locked || c->state == BMU_STATE_LOCKED) {
         v.etat = "VERROUILLEE";
@@ -83,6 +107,8 @@ static inline ui_channel_view_t ui_channel_view(const ui_channel_t *c)
         v.cause = "Surcharge parc";
     } else if (measure) {
         v.cause = measure;
+    } else if (c->waiting_return) {
+        v.cause = "Attente recharge (seuil de retour)";
     }
 
     /* Peut-être passante : passe avant toute autre cause */
@@ -123,6 +149,7 @@ typedef struct {
     bool    pairing;       /**< Un code d'appairage est affiché */
     bool    pairing_blocked;       /**< Fenêtre fermée après trop d'échecs */
     bool    pairing_refused_other; /**< Une autre demande a été refusée */
+    uint32_t stray_channels;       /**< Un bit par voie passante hors commande */
 } ui_fleet_t;
 
 /** Texte du bandeau, une alerte par ligne ; vide (et faux) s'il n'y en a pas. */
@@ -142,6 +169,17 @@ static inline bool ui_banner_text(const ui_fleet_t *f, char *buf, size_t len)
         if (!(f->lost_boards & (1u << b))) continue;
         char line[48];
         snprintf(line, sizeof(line), "CARTE %d PERDUE : a confirmer", b + 1);
+        add(line);
+    }
+    if (f->stray_channels != 0) {
+        add("Voie passante hors commande : marche forcee ou MOSFET");
+        char line[96] = "Voies"; /* 32 voies au plus : 92 caractères */
+        size_t n = 5;
+        for (int i = 0; i < 32; i++) {
+            if (!(f->stray_channels & (1u << i))) continue;
+            const int w = snprintf(line + n, sizeof(line) - n, " %d", i + 1);
+            if (w > 0) n += (size_t)w;
+        }
         add(line);
     }
     if (f->pairing) add("APPAIRAGE EN COURS");

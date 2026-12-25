@@ -16,7 +16,7 @@ TESTS = test_protection test_ble_victron test_config_labels test_vedirect_parser
         test_overcurrent test_security test_soh_features
 BINS  = $(addprefix $(BUILD)/,$(TESTS))
 
-.PHONY: all clean download_unity run
+.PHONY: all clean download_unity run lifepo4
 
 all: download_unity $(BINS) run
 
@@ -60,7 +60,7 @@ $(BUILD)/test_soh_features: test_soh_features/main/test_soh_features.cpp test_so
 # EXTRA_CXXFLAGS=-DTEST_MAX_CURRENT_A=10.0f rejoue l'ancienne échelle.
 OC_GEN = $(BUILD)/overcurrent
 OC_INC = -Itest_overcurrent/stubs -I$(OC_GEN) \
-         $(foreach c,types config ina237 protection tca9535 rint soh i2c i2c_bitbang i2c_hotplug climate,-I../components/bmu_$(c)/include)
+         $(foreach c,types config ina237 protection tca9535 rint soh i2c i2c_bitbang i2c_hotplug climate display,-I../components/bmu_$(c)/include)
 OC_SRC = test_overcurrent/main/test_overcurrent.cpp \
          ../components/bmu_i2c/bmu_i2c.cpp \
          ../components/bmu_climate/bmu_climate.cpp \
@@ -74,9 +74,21 @@ OC_SRC = test_overcurrent/main/test_overcurrent.cpp \
 
 $(OC_GEN)/bmu_kconfig.h: ../components/bmu_config/Kconfig ../components/bmu_rint/Kconfig
 	@mkdir -p $(OC_GEN)
-	awk '$$1=="config" {n=$$2} $$1=="default" && n!="" && $$2 ~ /^[0-9]+$$/ {print "#define CONFIG_" n " " $$2; n=""}' $^ > $@
+	awk '$$1=="choice" {c=1} $$1=="endchoice" {c=0} $$1=="config" {n=$$2} \
+	     $$1=="default" && c && $$2 ~ /^[A-Z]/ {print "#ifndef BMU_TEST_CHOIX_FORCE\n#define CONFIG_" $$2 " 1\n#endif"} \
+	     $$1=="default" && n!="" && $$2 ~ /^[0-9]+$$/ { \
+	         if ($$3=="if") print "#if defined(CONFIG_" $$4 ")\n#define CONFIG_" n " " $$2 "\n#endif"; \
+	         else {print "#define CONFIG_" n " " $$2; n=""} }' $^ > $@
 
-$(BUILD)/test_overcurrent: $(OC_SRC) $(wildcard test_overcurrent/main/*.inc test_overcurrent/stubs/*.h test_overcurrent/stubs/*/*.h) $(OC_GEN)/bmu_kconfig.h download_unity
+OC_DEPS = $(OC_SRC) $(wildcard test_overcurrent/main/*.inc test_overcurrent/stubs/*.h test_overcurrent/stubs/*/*.h) $(OC_GEN)/bmu_kconfig.h
+
+# Même suite avec l'autre profil de chimie (le défaut est celui du Kconfig).
+lifepo4: download_unity $(BUILD)/test_overcurrent_lifepo4
+	./$(BUILD)/test_overcurrent_lifepo4
+
+$(BUILD)/test_overcurrent_lifepo4: EXTRA_CXXFLAGS += -DBMU_TEST_CHOIX_FORCE -DCONFIG_BMU_CHEMISTRY_LIFEPO4_8S=1
+
+$(BUILD)/test_overcurrent $(BUILD)/test_overcurrent_lifepo4: $(OC_DEPS) download_unity
 	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) -DCONFIG_BMU_I2C_BB_ENABLED=1 -DCONFIG_BMU_I2C_HOTPLUG_INTERVAL_S=10 \
 		-DCONFIG_BMU_I2C_HOTPLUG_STACK_SIZE=3072 -DCONFIG_BMU_I2C_HOTPLUG_TASK_PRIORITY=3 -Wno-missing-field-initializers $(UNITY_INC) $(OC_INC) -o $@ $(OC_SRC) $(UNITY_SRC)
 

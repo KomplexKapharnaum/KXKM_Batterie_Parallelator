@@ -80,12 +80,13 @@ void bmu_ui_config_create(lv_obj_t *parent, bmu_ui_ctx_t *ctx)
     section_label(cont, "WIFI : non disponible");
 
     /* --- Section : Seuils protection (lecture seule) --- */
-    section_label(cont, "SEUILS : fixe a la compilation");
+    section_label(cont, "SEUILS " BMU_CHEMISTRY_NAME " : fixes a la compilation");
     uint16_t v_min = 0, v_max = 0, i_max = 0, v_diff = 0;
     bmu_config_get_thresholds(&v_min, &v_max, &i_max, &v_diff);
     lv_obj_t *thr = lv_label_create(cont);
-    lv_label_set_text_fmt(thr, "V min %u mV   V max %u mV\nI max %u mA   V diff %u mV",
-                          v_min, v_max, i_max, v_diff);
+    lv_label_set_text_fmt(thr, "V min %u mV   V max %u mV\nI max %u mA   V diff %u mV\n"
+                          "V retour %u mV", v_min, v_max, i_max, v_diff,
+                          (unsigned)BMU_RETURN_VOLTAGE_MV);
     lv_obj_set_style_text_color(thr, UI_COLOR_TEXT_SEC, 0);
 
     /* --- Section : MQTT (retiré du firmware) --- */

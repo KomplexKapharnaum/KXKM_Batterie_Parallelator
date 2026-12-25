@@ -174,10 +174,14 @@ void bmu_config_log(void)
         ESP_LOGI(TAG, "Config: V_min=%umV V_max=%umV I_max=%umA V_diff=%umV",
                  (unsigned)BMU_MIN_VOLTAGE_MV, (unsigned)BMU_MAX_VOLTAGE_MV,
                  (unsigned)BMU_MAX_CURRENT_MA, (unsigned)BMU_VOLTAGE_DIFF_MV);
+        ESP_LOGI(TAG, "Config: profil %s, V_retour=%umV", BMU_CHEMISTRY_NAME,
+                 (unsigned)BMU_RETURN_VOLTAGE_MV);
     } else {
         /* Fallback pre-load : affiche les defauts Kconfig */
         ESP_LOGI(TAG, "Config (Kconfig): V_min=%dmV V_max=%dmV I_max=%dmA",
                  BMU_MIN_VOLTAGE_MV, BMU_MAX_VOLTAGE_MV, BMU_MAX_CURRENT_MA);
+        ESP_LOGI(TAG, "Config (Kconfig): profil %s, V_retour=%dmV", BMU_CHEMISTRY_NAME,
+                 BMU_RETURN_VOLTAGE_MV);
         ESP_LOGI(TAG, "Config (Kconfig): V_diff=%dmV delay=%dms nb_switch_max=%d",
                  BMU_VOLTAGE_DIFF_MV, BMU_RECONNECT_DELAY_MS, BMU_NB_SWITCH_MAX);
         ESP_LOGI(TAG, "Config (Kconfig): overcurrent_factor=%d/1000 loop=%dms",

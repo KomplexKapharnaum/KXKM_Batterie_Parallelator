@@ -49,6 +49,30 @@ typedef enum {
     BMU_STATE_LOCKED
 } bmu_battery_state_t;
 
+// ── Profil de chimie du parc ──
+typedef enum {
+    BMU_CHEM_LIION_7S = 0,
+    BMU_CHEM_LIFEPO4_8S,
+} bmu_chemistry_t;
+
+// ── Cause de la dernière coupure d'une voie (RAM, non persistée) ──
+typedef enum {
+    BMU_CUT_NONE = 0,       /**< Aucune coupure depuis le démarrage */
+    BMU_CUT_UNDERVOLTAGE,
+    BMU_CUT_OVERVOLTAGE,
+    BMU_CUT_OVERCURRENT,
+    BMU_CUT_VOLTAGE_JUMP,
+    BMU_CUT_IMBALANCE,
+    BMU_CUT_SENSOR,         /**< Capteur muet, retiré ou remplacé */
+    BMU_CUT_HOLD,           /**< Maintien posé par le hotplug */
+    BMU_CUT_TOPOLOGY,
+    BMU_CUT_OPERATOR,
+    BMU_CUT_FLEET_OVERLOAD,
+    BMU_CUT_SWITCH_COUNT,   /**< Trop de reconnexions */
+    BMU_CUT_CLOSE_FAILED,   /**< Fermeture non confirmée */
+    BMU_CUT_RINT,           /**< Ouverture voulue pour une mesure */
+} bmu_cut_cause_t;
+
 // ── Device health ──
 typedef struct {
     uint8_t score;          // 0-100
@@ -82,6 +106,7 @@ typedef struct {
     bool     fleet_overload; /**< Surcharge parc : tout est ouvert */
     int8_t   overload_worst; /**< Voie la plus chargée à la surcharge, -1 */
     bool     store_ok;   /**< Faux : mémoire des verrous perdue, rien ne ferme */
+    bmu_chemistry_t chemistry; /**< Profil de seuils compilé */
 
     struct {
         float               voltage_mv;
@@ -92,6 +117,8 @@ typedef struct {
         bool                balancer_active; /**< Neutre : équilibreur retiré */
         bool                off_unconfirmed; /**< Ouverture non confirmée */
         bool                close_blocked;   /**< Fermetures jamais confirmées */
+        bmu_cut_cause_t     cut_cause;       /**< Dernière coupure */
+        bool                stray_current;   /**< Passante hors commande */
     } battery[BMU_MAX_BATTERIES];
 
     float fleet_max_mv;

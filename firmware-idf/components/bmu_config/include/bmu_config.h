@@ -12,12 +12,24 @@ extern "C" {
 /* ── Kconfig compile-time defaults (inchangé) ──────────────────────── */
 #define BMU_MIN_VOLTAGE_MV      CONFIG_BMU_MIN_VOLTAGE_MV
 #define BMU_MAX_VOLTAGE_MV      CONFIG_BMU_MAX_VOLTAGE_MV
+#define BMU_RETURN_VOLTAGE_MV   CONFIG_BMU_RETURN_VOLTAGE_MV
 #define BMU_MAX_CURRENT_MA      CONFIG_BMU_MAX_CURRENT_MA
 #define BMU_VOLTAGE_DIFF_MV     CONFIG_BMU_VOLTAGE_DIFF_MV
 #define BMU_RECONNECT_DELAY_MS  CONFIG_BMU_RECONNECT_DELAY_MS
 #define BMU_NB_SWITCH_MAX       CONFIG_BMU_NB_SWITCH_MAX
 #define BMU_OVERCURRENT_FACTOR  CONFIG_BMU_OVERCURRENT_FACTOR
 #define BMU_LOOP_PERIOD_MS      CONFIG_BMU_LOOP_PERIOD_MS
+
+/* Profil du parc compilé (bmu_chemistry_t est dans bmu_types.h). */
+#if defined(CONFIG_BMU_CHEMISTRY_LIION_7S)
+#define BMU_CHEMISTRY           BMU_CHEM_LIION_7S
+#define BMU_CHEMISTRY_NAME      "Li-ion 7S"
+#elif defined(CONFIG_BMU_CHEMISTRY_LIFEPO4_8S)
+#define BMU_CHEMISTRY           BMU_CHEM_LIFEPO4_8S
+#define BMU_CHEMISTRY_NAME      "LiFePO4 8S"
+#else
+#error "Chimie du parc non definie (BMU_CHEMISTRY, menuconfig)"
+#endif
 
 #define BMU_MAX_BATTERIES       32
 #define BMU_MAX_TCA             8

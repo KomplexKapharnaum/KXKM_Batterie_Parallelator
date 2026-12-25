@@ -86,6 +86,14 @@ typedef struct {
 
     uint32_t              off_fail_count[BMU_MAX_BATTERIES]; /**< Ordres OFF non confirmés */
 
+    bmu_cut_cause_t       cut_cause[BMU_MAX_BATTERIES];
+    bool                  return_required[BMU_MAX_BATTERIES]; /**< Coupée pour sous-tension : reconnexion
+                                                                   automatique au seuil de retour */
+    uint32_t              pending_was_return; /**< Exigence à reposer si le ON différé échoue */
+    bool                  stray_current[BMU_MAX_BATTERIES];   /**< Passante hors commande */
+    uint8_t               stray_count[BMU_MAX_BATTERIES];
+    int64_t               open_since_ms[BMU_MAX_BATTERIES];   /**< Ouverture confirmée */
+
     // RTOS task + queue infrastructure
     bmu_protection_queues_t queues;
     uint16_t                cycle_count;
@@ -104,6 +112,14 @@ typedef struct {
 #define BMU_RINT_TRANSFER_RATIO    0.8f  /**< Part du seuil réversible après report */
 #define BMU_STORE_RETRY_MS         10000 /**< Écart entre essais d'écriture en échec */
 #define BMU_CMD_TTL_MS             1000  /**< Échéance d'une commande postée */
+#define BMU_STRAY_CURRENT_MA       CONFIG_BMU_STRAY_CURRENT_MA
+#define BMU_STRAY_RELEASE_MA       CONFIG_BMU_STRAY_RELEASE_MA
+#define BMU_STRAY_CONFIRM_CYCLES   CONFIG_BMU_STRAY_CONFIRM_CYCLES
+/** Après une ouverture confirmée, le registre CURRENT peut encore dater
+ *  d'avant : une conversion dure 64 × (540 + 540) µs = 69 ms (ADC_CONFIG
+ *  0xB903, bmu_ina237.h), il en faut deux. L'ouverture du MOSFET (quelques ms)
+ *  est couverte par la marge. */
+#define BMU_STRAY_SETTLE_MS        500
 
 #define BMU_IMBALANCE_CONFIRM_CYCLES 3  /**< Cycles d'imbalance avant disconnect */
 /** Lectures consécutives avant de croire une tension suspecte : un parasite

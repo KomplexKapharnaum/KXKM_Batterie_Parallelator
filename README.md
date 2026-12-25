@@ -60,7 +60,7 @@ pio run -e kxkm-s3-16MB --target upload
 
 # Run all tests (no hardware needed)
 pio test -e sim-host          # 13 PlatformIO tests
-cd firmware-idf && idf.py build  # 13 ESP-IDF host tests
+cd firmware-idf/test && make all  # 14 ESP-IDF host suites
 
 # Cloud stack (kxkm-ai server)
 cd kxkm-api && cp .env.example .env && docker compose up -d
@@ -98,7 +98,7 @@ One TCA9535 and four INA237 per board.
 | `bmu_soh` | On-device SOH estimate (TFLite Micro) |
 | `bmu_ble` | NimBLE GATT services |
 | `bmu_ble_victron` / `_gatt` / `_scan` | Victron advertising, SmartShunt emulation, scanner |
-| `bmu_vedirect` | VE.Direct input (disabled by default) |
+| `bmu_vedirect` | VE.Direct input (enabled in `sdkconfig.defaults`, RX on GPIO21) |
 | `bmu_display` | LVGL screen |
 | `bmu_climate` | AHT30 temperature and humidity |
 | `bmu_config` / `bmu_storage` / `bmu_types` | Settings, NVS/FAT/SD, shared types |
@@ -108,6 +108,9 @@ One TCA9535 and four INA237 per board.
 - A channel closes only if its voltage, current, sensor health and the 10 s
   delay allow it, and its voltage is within 0.5 V of the estimated bus. With
   no channel closed, the largest group within 0.5 V closes at once.
+- After an undervoltage cut a channel reconnects by itself only once its
+  open-circuit voltage reaches the return threshold. A manual ON closes it
+  below that threshold (above the low cut) to charge it.
 - Out of range or over 10 A: the channel opens and may reconnect.
 - Over 14 A or over-voltage, confirmed by a second reading: ERROR, latched
   until acknowledged on the screen.
@@ -115,18 +118,31 @@ One TCA9535 and four INA237 per board.
 - Net bus current beyond what the closed channels can carry: all open; a
   single fleet latch may follow, acknowledged on the screen.
 - ERROR, LOCKED, operator OFF and the fleet latch survive a reboot.
+- Current on a channel commanded open (forced-on jumper or stuck MOSFET) is
+  reported, never acted upon.
+
+| Voltage threshold | Li-ion 7S (default) | LiFePO4 8S |
+|-------------------|---------------------|------------|
+| High cut | 29,400 mV | 29,200 mV |
+| Low cut | 24,000 mV | 24,000 mV |
+| Return after undervoltage | 25,200 mV | 25,600 mV |
 
 | Threshold | Default |
 |-----------|---------|
-| Min voltage | 24,000 mV |
-| Max voltage | 30,000 mV |
 | Max current | 10,000 mA |
 | Closing voltage window | 500 mV |
 | In-service imbalance | 1,000 mV |
 | Reconnect delay | 10,000 ms |
 | Reconnection limit | 5 |
 
-The protection uses the Kconfig values.
+A fleet has a single chemistry, chosen at build time (`idf.py menuconfig`); the
+three voltage thresholds follow it and cannot be edited separately. The
+protection uses the Kconfig values.
+
+Every pack has its own internal BMS: the BMU is a second barrier at fleet level,
+not a cell-level protection. The hardware forced-on jumper closes the channels
+of a board without the firmware, which cannot open them and only reports them
+when current flows.
 
 ### LED Behavior
 
@@ -197,7 +213,7 @@ Docker stack on `kxkm-ai` server:
 
 ## Testing
 
-**26 tests total** — no hardware required.
+No hardware required.
 
 ### PlatformIO sim-host (13 tests)
 
@@ -216,22 +232,29 @@ pio test -e sim-host
 | `test_mqtt_influx_codec` | 3 | JSON MQTT + topic parsing |
 | `test_emulation_bench` | - | Emulation benchmark |
 
-### ESP-IDF Host Tests (13 tests)
+### ESP-IDF Host Tests (14 suites)
 
 ```bash
-cd firmware-idf && idf.py build
+cd firmware-idf/test && make all
+make lifepo4   # test_overcurrent with the LiFePO4 8S profile
 ```
 
 | Suite | Tests | Covers |
 |-------|:-----:|--------|
-| `test_protection` | 13 | Full state machine (ESP-IDF) |
+| `test_overcurrent` | 222 | Protection, drivers, hotplug, R_int (real sources) |
+| `test_security` | 45 | BLE pairing rules, screen state/action rules (real headers) |
+| `test_ble_victron` | 25 | Instant Readout payload encoding |
+| `test_soh_features` | 18 | SOH model inputs against the training scripts |
+| `test_rint` | 18 | R_int calculation |
+| `test_protection` | 13 | V/I/imbalance/lock state machine (copy) |
+| `test_config_labels` | 12 | Battery label management |
+| `test_health_score` | 10 | Health score |
+| `test_vedirect_parser` | 10 | VE.Direct frame parsing |
+| `test_i2c_bitbang` | 8 | Bit-bang I2C |
 | `test_victron_gatt` | 8 | GATT encoding (V, SOC, alarm, TTG, T) |
+| `test_ble_soh` | 7 | SOH BLE payload |
+| `test_snapshot` | 7 | Snapshot structure |
 | `test_victron_scan` | 5 | Payload parsing, expiry, MAC, CID |
-| `test_ble_victron` | - | Battery/solar payload encoding |
-| `test_vedirect_parser` | - | VE.Direct frame parsing |
-| `test_rint` | - | R_int calculation |
-| `test_config_labels` | - | Battery label management |
-| `test_vrm_topics` | - | VRM topic generation |
 
 ### CI/CD Pipelines
 
@@ -338,7 +361,7 @@ KXKM_Batterie_Parallelator/
 ├── firmware-idf/          # ESP-IDF 5.4 firmware (25 components)
 │   ├── components/        # Modular ESP-IDF components
 │   ├── main/              # app_main entry point
-│   └── test/              # Unity host tests (13 suites)
+│   └── test/              # Unity host tests (14 suites)
 ├── firmware/              # Legacy PlatformIO/Arduino firmware
 │   ├── src/               # Source modules
 │   ├── test/              # sim-host tests (8 suites, 13 tests)

@@ -1,12 +1,35 @@
 menu "BMU Protection Config"
 
+    choice BMU_CHEMISTRY
+        prompt "Chimie du parc"
+        default BMU_CHEMISTRY_LIION_7S
+        help
+            Une seule chimie par parc. Les trois seuils de tension en
+            decoulent et ne se reglent pas separement.
+
+        config BMU_CHEMISTRY_LIION_7S
+            bool "Li-ion 7S"
+
+        config BMU_CHEMISTRY_LIFEPO4_8S
+            bool "LiFePO4 8S"
+
+    endchoice
+
+    # Sans libelle : non editables, une valeur de sdkconfig est ignoree.
     config BMU_MIN_VOLTAGE_MV
-        int "Seuil sous-tension (mV)"
-        default 24000
+        int
+        default 24000 if BMU_CHEMISTRY_LIION_7S
+        default 24000 if BMU_CHEMISTRY_LIFEPO4_8S
 
     config BMU_MAX_VOLTAGE_MV
-        int "Seuil sur-tension (mV)"
-        default 30000
+        int
+        default 29400 if BMU_CHEMISTRY_LIION_7S
+        default 29200 if BMU_CHEMISTRY_LIFEPO4_8S
+
+    config BMU_RETURN_VOLTAGE_MV
+        int
+        default 25200 if BMU_CHEMISTRY_LIION_7S
+        default 25600 if BMU_CHEMISTRY_LIFEPO4_8S
 
     config BMU_MAX_CURRENT_MA
         int "Seuil sur-courant (mA)"
@@ -67,6 +90,25 @@ menu "BMU Protection Config"
             Audit H7 : abaissé de 2.0 à 1.4 pour une coupure ferme plus tôt
             (la fenêtre 1.0×–facteur× n'est que déconnexion réversible).
             Valeur par défaut sûre — à valider selon MOSFET/chimie.
+
+    config BMU_STRAY_CURRENT_MA
+        int "Voie passante hors commande : seuil de detection (mA)"
+        range 100 5000
+        default 500
+        help
+            Courant, en valeur absolue, sur une voie dont l'ouverture est
+            confirmee. 500 mA : dix fois la zone morte du compteur Ah (50 mA).
+            Alerte seule. En dessous, une voie passante reste invisible.
+
+    config BMU_STRAY_RELEASE_MA
+        int "Voie passante hors commande : seuil de retour a la normale (mA)"
+        range 60 4000
+        default 250
+
+    config BMU_STRAY_CONFIRM_CYCLES
+        int "Voie passante hors commande : cycles consecutifs"
+        range 1 50
+        default 5
 
     config BMU_LOOP_PERIOD_MS
         int "Periode boucle protection (ms)"
