@@ -482,9 +482,9 @@ void test_m_stray_release_has_hysteresis(void)
     spaced(3 * N);
     TEST_ASSERT_TRUE(prot.stray_current[0]);
     chip[0].current_a = RELEASE_A - 0.01;
-    spaced(N - 1);
+    spaced(3 * N); /* l'alerte ne retombe plus seule */
     TEST_ASSERT_TRUE(prot.stray_current[0]);
-    spaced(1);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_end_forced(&prot));
     TEST_ASSERT_FALSE(prot.stray_current[0]);
 }
 
@@ -581,8 +581,8 @@ void test_m_stray_counts_on_the_bus(void)
     TEST_ASSERT_TRUE(mosfet_on(1));
 }
 
-/* Lecture ratée isolée : l'alerte tient ; capteur muet ou carte perdue : plus
- * de mesure, plus d'alerte. */
+/* Lecture ratée, capteur muet ou carte perdue : une mesure absente ne lève
+ * jamais l'alerte. */
 void test_m_stray_needs_a_sensor_and_a_board(void)
 {
     forced_channel0(1.0);
@@ -593,7 +593,7 @@ void test_m_stray_needs_a_sensor_and_a_board(void)
     TEST_ASSERT_TRUE(prot.stray_current[0]);
     chip[0].read_errors = 1000;
     spaced(6);
-    TEST_ASSERT_FALSE(prot.stray_current[0]);
+    TEST_ASSERT_TRUE(prot.stray_current[0]);
 
     setUp();
     connected2();
@@ -605,7 +605,7 @@ void test_m_stray_needs_a_sensor_and_a_board(void)
     scans(3);
     spaced(1);
     TEST_ASSERT_TRUE(tca2[1].lost);
-    TEST_ASSERT_FALSE(prot.stray_current[4]);
+    TEST_ASSERT_TRUE(prot.stray_current[4]);
 }
 
 /* Trois voies, la troisième forcée à 13 A : ni son courant ni sa capacité ne
@@ -656,7 +656,7 @@ void test_m_stray_is_published_and_cleared_on_change(void)
     TEST_ASSERT_FALSE(snap.battery[1].stray_current);
     prot.return_required[0] = true;
     bmu_protection_channel_changed(&prot, 0);
-    TEST_ASSERT_FALSE(prot.stray_current[0]);
+    TEST_ASSERT_TRUE(prot.stray_current[0]);
     TEST_ASSERT_FALSE(prot.return_required[0]);
 }
 

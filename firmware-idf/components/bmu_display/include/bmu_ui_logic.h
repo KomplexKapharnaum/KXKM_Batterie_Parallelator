@@ -34,6 +34,7 @@ typedef struct {
     bmu_cut_cause_t error_cause; /**< Motif du verrou ERROR, en RAM */
     bool  stray;           /**< Passante hors commande */
     bool  auto_suspended;  /**< Une voie passante : aucune fermeture automatique */
+    bool  waiting_overvoltage; /**< Coupée pour surtension, au-dessus du retour haut */
 } ui_channel_t;
 
 typedef enum {
@@ -118,6 +119,8 @@ static inline ui_channel_view_t ui_channel_view(const ui_channel_t *c)
         v.cause = "Auto suspendue : voie passante";
     } else if (c->waiting_return) {
         v.cause = "Attente recharge (seuil de retour)";
+    } else if (c->waiting_overvoltage) {
+        v.cause = "Attente fin de surtension";
     }
 
     /* Peut-être passante : passe avant toute autre cause */

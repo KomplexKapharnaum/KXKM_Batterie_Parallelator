@@ -111,25 +111,35 @@ One TCA9535 and four INA237 per board.
 - After an undervoltage cut a channel reconnects by itself only once its
   open-circuit voltage reaches the return threshold. A manual ON closes it
   below that threshold (above the low cut) to charge it.
+- The first reading above the profile high cut opens the channel, whatever its
+  value. After an over-voltage cut it reconnects by itself only below the high
+  return threshold, or on a manual ON.
 - Out of range or over 10 A: the channel opens and may reconnect.
 - Over 14 A confirmed by a second reading, over-voltage above the profile
-  cut-off lasting about 1 s, or any reading above 30 V: ERROR, latched until
-  acknowledged on the screen. A shorter over-voltage only opens the channel.
+  cut-off lasting about 1 s, or a reading above 30 V confirmed by a second one
+  (above 35 V, or after a jump of more than 30 %: by three in a row): ERROR,
+  latched until acknowledged on the screen. A shorter over-voltage only opens
+  the channel.
 - A channel conducting while commanded open (hardware forced mode or a
   stuck MOSFET) raises an alert and suspends automatic closures; it is never
-  latched on its current, since the firmware cannot open it.
+  latched on its current, since the firmware cannot open it. The alert holds
+  until the operator confirms on the screen that forced mode is over (refused
+  while current flows or a channel concerned is not measured), or a reboot.
+- With no channel closed, nothing closes automatically until every open
+  channel has been measured quiet since it was opened (about 1.5 s).
 - More than 5 reconnections: LOCKED, lifted from the screen or over BLE.
 - Net bus current beyond what the closed channels can carry: all open; a
   single fleet latch may follow, acknowledged on the screen.
 - ERROR, LOCKED, operator OFF and the fleet latch survive a reboot.
 - Current on a channel commanded open (forced-on jumper or stuck MOSFET) is
-  reported, never acted upon.
+  reported; the firmware cannot interrupt it.
 
 | Voltage threshold | Li-ion 7S (default) | LiFePO4 8S |
 |-------------------|---------------------|------------|
 | High cut | 29,400 mV | 29,200 mV |
 | Low cut | 24,000 mV | 24,000 mV |
 | Return after undervoltage | 25,200 mV | 25,600 mV |
+| Return after over-voltage | 28,900 mV | 28,000 mV |
 
 | Threshold | Default |
 |-----------|---------|
@@ -140,7 +150,7 @@ One TCA9535 and four INA237 per board.
 | Reconnection limit | 5 |
 
 A fleet has a single chemistry, chosen at build time (`idf.py menuconfig`); the
-three voltage thresholds follow it and cannot be edited separately. The
+four voltage thresholds follow it and cannot be edited separately. The
 protection uses the Kconfig values.
 
 Every pack has its own internal BMS: the BMU is a second barrier at fleet level,

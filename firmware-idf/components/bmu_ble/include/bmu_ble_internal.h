@@ -74,6 +74,9 @@ void bmu_ble_control_on_subscribe(uint16_t conn, uint16_t attr_handle, bool noti
 void bmu_ble_control_on_disconnect(uint16_t conn);
 void bmu_ble_park_notify_start(void);
 void bmu_ble_park_notify_stop(void);
+/** 0x003E n'est notifiée qu'aux liens authentifiés, par envoi explicite. */
+void bmu_ble_park_on_subscribe(uint16_t conn, uint16_t attr_handle, bool notify);
+void bmu_ble_park_on_disconnect(uint16_t conn);
 
 #ifdef __cplusplus
 }

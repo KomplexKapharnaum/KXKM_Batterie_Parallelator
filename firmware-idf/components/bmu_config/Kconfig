@@ -31,6 +31,11 @@ menu "BMU Protection Config"
         default 25200 if BMU_CHEMISTRY_LIION_7S
         default 25600 if BMU_CHEMISTRY_LIFEPO4_8S
 
+    config BMU_OV_RETURN_VOLTAGE_MV
+        int
+        default 28900 if BMU_CHEMISTRY_LIION_7S
+        default 28000 if BMU_CHEMISTRY_LIFEPO4_8S
+
     config BMU_MAX_CURRENT_MA
         int "Seuil sur-courant (mA)"
         default 10000

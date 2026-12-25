@@ -583,6 +583,39 @@
   {"name": "charge_fleet_accepted", "characteristics": [
     {"uuid": "4B584B4D-0033-4B4D-424D-55424C450000", "bytes": "010300", "fields": {"last_cmd": 1, "battery_idx": 3, "result": 0}},
     {"uuid": "4B584B4D-003E-4B4D-424D-55424C450000", "bytes": "0110000911000000000103", "fields": {"version": 1, "refusal_count": 16, "refusal_cmd": 0, "refusal_channel": 9, "refusal_cause": 17, "window_open": 0, "window_remaining_s": 0, "code_failures": 0, "bonds": 1, "bond_capacity": 3}}
+  ]},
+  {"name": "waiting_overvoltage", "characteristics": [
+    {"uuid": "4B584B4D-0010-4B4D-424D-55424C450000", "bytes": "4C680000DC05000000DC050000FA00000000", "fields": {"voltage_mv": 26700, "current_ma": 1500, "state": 0, "ah_discharge_mah": 1500, "ah_charge_mah": 250, "nb_switch": 0}},
+    {"uuid": "4B584B4D-0011-4B4D-424D-55424C450000", "bytes": "48710000DC05000001DC050000FA00000000", "fields": {"voltage_mv": 29000, "current_ma": 1500, "state": 1, "ah_discharge_mah": 1500, "ah_charge_mah": 250, "nb_switch": 0}},
+    {"uuid": "4B584B4D-0012-4B4D-424D-55424C450000", "bytes": "4C680000DC05000000DC050000FA00000000", "fields": {"voltage_mv": 26700, "current_ma": 1500, "state": 0, "ah_discharge_mah": 1500, "ah_charge_mah": 250, "nb_switch": 0}},
+    {"uuid": "4B584B4D-0013-4B4D-424D-55424C450000", "bytes": "4C680000DC05000000DC050000FA00000000", "fields": {"voltage_mv": 26700, "current_ma": 1500, "state": 0, "ah_discharge_mah": 1500, "ah_charge_mah": 250, "nb_switch": 0}},
+    {"uuid": "4B584B4D-0039-4B4D-424D-55424C450000", "bytes": "9B00B90084677E68DC05019B00B90084677E68DC05019B00B90084677E68DC05019B00B90084677E68DC0501", "fields": {"ch0.r_ohmic_mohm_x10": 155, "ch0.r_total_mohm_x10": 185, "ch0.v_load_mv": 26500, "ch0.v_ocv_mv": 26750, "ch0.i_load_ma": 1500, "ch0.valid": 1, "ch1.r_ohmic_mohm_x10": 155, "ch1.r_total_mohm_x10": 185, "ch1.v_load_mv": 26500, "ch1.v_ocv_mv": 26750, "ch1.i_load_ma": 1500, "ch1.valid": 1, "ch2.r_ohmic_mohm_x10": 155, "ch2.r_total_mohm_x10": 185, "ch2.v_load_mv": 26500, "ch2.v_ocv_mv": 26750, "ch2.i_load_ma": 1500, "ch2.valid": 1, "ch3.r_ohmic_mohm_x10": 155, "ch3.r_total_mohm_x10": 185, "ch3.v_load_mv": 26500, "ch3.v_ocv_mv": 26750, "ch3.i_load_ma": 1500, "ch3.valid": 1}},
+    {"uuid": "4B584B4D-003A-4B4D-424D-55424C450000", "bytes": "4B9B00B90001644B9B00B90001644B9B00B90001644B9B00B9000164", "fields": {"ch0.soh_pct": 75, "ch0.r_ohmic_mohm_x10": 155, "ch0.r_total_mohm_x10": 185, "ch0.rint_valid": 1, "ch0.soh_confidence": 100, "ch1.soh_pct": 75, "ch1.r_ohmic_mohm_x10": 155, "ch1.r_total_mohm_x10": 185, "ch1.rint_valid": 1, "ch1.soh_confidence": 100, "ch2.soh_pct": 75, "ch2.r_ohmic_mohm_x10": 155, "ch2.r_total_mohm_x10": 185, "ch2.rint_valid": 1, "ch2.soh_confidence": 100, "ch3.soh_pct": 75, "ch3.r_ohmic_mohm_x10": 155, "ch3.r_total_mohm_x10": 185, "ch3.rint_valid": 1, "ch3.soh_confidence": 100}},
+    {"uuid": "4B584B4D-003B-4B4D-424D-55424C450000", "bytes": "040064006400640064", "fields": {"nb": 4, "ch0.flags": 0, "ch0.duty_pct": 100, "ch1.flags": 0, "ch1.duty_pct": 100, "ch2.flags": 0, "ch2.duty_pct": 100, "ch3.flags": 0, "ch3.duty_pct": 100}},
+    {"uuid": "4B584B4D-0020-4B4D-424D-55424C450000", "bytes": "322E302E30", "fields": {"version": "2.0.0"}},
+    {"uuid": "4B584B4D-0021-4B4D-424D-55424C450000", "bytes": "F0490200", "fields": {"free_heap": 150000}},
+    {"uuid": "4B584B4D-0022-4B4D-424D-55424C450000", "bytes": "100E0000", "fields": {"uptime_s": 3600}},
+    {"uuid": "4B584B4D-0023-4B4D-424D-55424C450000", "bytes": "646973636F6E6E6563746564", "fields": {"ip_neutral": "disconnected"}},
+    {"uuid": "4B584B4D-0024-4B4D-424D-55424C450000", "bytes": "040101", "fields": {"nb_ina": 4, "nb_tca": 1, "valid": 1}},
+    {"uuid": "4B584B4D-0025-4B4D-424D-55424C450000", "bytes": "726A82141CA296000300E204000001", "fields": {"battery_voltage_mv": 27250, "battery_current_ma": 5250, "panel_voltage_mv": 41500, "panel_power_w": 150, "charge_state": 3, "error_code": 0, "yield_today_wh": 1250, "valid": 1}},
+    {"uuid": "4B584B4D-0026-4B4D-424D-55424C450000", "bytes": "00", "fields": {"nb": 0}},
+    {"uuid": "4B584B4D-0033-4B4D-424D-55424C450000", "bytes": "010300", "fields": {"last_cmd": 1, "battery_idx": 3, "result": 0}},
+    {"uuid": "4B584B4D-0035-4B4D-424D-55424C450000", "bytes": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "fields": {"neutral": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"}},
+    {"uuid": "4B584B4D-0036-4B4D-424D-55424C450000", "bytes": "04423100000000000000423200000000000000423300000000000000423400000000000000", "fields": {"nb": 4, "ch0.label": "B1", "ch1.label": "B2", "ch2.label": "B3", "ch3.label": "B4"}},
+    {"uuid": "4B584B4D-0037-4B4D-424D-55424C450000", "bytes": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "fields": {"neutral": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"}},
+    {"uuid": "4B584B4D-0038-4B4D-424D-55424C450000", "bytes": "6B2D6C6564310000000000000000000000000000000000000000000000000000", "fields": {"device_name": "k-led1"}},
+    {"uuid": "68C10011-B17F-4D3A-A290-34AD6499937C", "bytes": "6E0A", "fields": {"voltage_cv": 2670}},
+    {"uuid": "68C10012-B17F-4D3A-A290-34AD6499937C", "bytes": "0000", "fields": {"current": 0}},
+    {"uuid": "68C10013-B17F-4D3A-A290-34AD6499937C", "bytes": "8813", "fields": {"soc_x100": 5000}},
+    {"uuid": "68C10014-B17F-4D3A-A290-34AD6499937C", "bytes": "3C000000", "fields": {"consumed_dah": 60}},
+    {"uuid": "68C10015-B17F-4D3A-A290-34AD6499937C", "bytes": "FFFF", "fields": {"time_to_go": 65535}},
+    {"uuid": "68C10016-B17F-4D3A-A290-34AD6499937C", "bytes": "7774", "fields": {"temperature_ck": 29815}},
+    {"uuid": "68C10017-B17F-4D3A-A290-34AD6499937C", "bytes": "0000", "fields": {"alarm": 0}},
+    {"uuid": "68C10020-B17F-4D3A-A290-34AD6499937C", "bytes": "4B584B4D20424D55", "fields": {"model": "KXKM BMU"}},
+    {"uuid": "68C10021-B17F-4D3A-A290-34AD6499937C", "bytes": "6B2D6C656431", "fields": {"serial": "k-led1"}},
+    {"uuid": "4B584B4D-003C-4B4D-424D-55424C450000", "bytes": "010000FF00C05DD87270621027B0360494AC", "fields": {"version": 1, "flags": 0, "lost_boards": 0, "overload_worst": 255, "chemistry": 0, "low_cut_mv": 24000, "high_cut_mv": 29400, "return_mv": 25200, "reversible_ma": 10000, "error_ma": 14000, "nb_channels": 4, "channels_crc16": 44180}},
+    {"uuid": "4B584B4D-003D-4B4D-424D-55424C450000", "bytes": "01040040000000015002000000400000000040000000", "fields": {"version": 1, "nb_channels": 4, "ch0.state": 0, "ch0.flags": 64, "ch0.cut_cause": 0, "ch0.error_cause": 0, "ch0.reconnects": 0, "ch1.state": 1, "ch1.flags": 80, "ch1.cut_cause": 2, "ch1.error_cause": 0, "ch1.reconnects": 0, "ch2.state": 0, "ch2.flags": 64, "ch2.cut_cause": 0, "ch2.error_cause": 0, "ch2.reconnects": 0, "ch3.state": 0, "ch3.flags": 64, "ch3.cut_cause": 0, "ch3.error_cause": 0, "ch3.reconnects": 0}},
+    {"uuid": "4B584B4D-003E-4B4D-424D-55424C450000", "bytes": "0110000911000000000103", "fields": {"version": 1, "refusal_count": 16, "refusal_cmd": 0, "refusal_channel": 9, "refusal_cause": 17, "window_open": 0, "window_remaining_s": 0, "code_failures": 0, "bonds": 1, "bond_capacity": 3}}
   ]}
  ]
 }

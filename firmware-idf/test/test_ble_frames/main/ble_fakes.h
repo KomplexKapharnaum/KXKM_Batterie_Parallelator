@@ -42,6 +42,7 @@ static bmu_ble_pairing_public_t f_pairing;
 static bmu_refusal_t f_refusal;
 static uint8_t f_refusal_channel;
 static bool f_rate_ok;
+static struct ble_gap_sec_state f_link[16]; /* sécurité de chaque lien */
 
 /* Commandes : la protection répond ce que le test a choisi. */
 static esp_err_t f_wait_ret;
@@ -91,6 +92,7 @@ static void fakes_reset(int nb)
     f_refusal = BMU_REFUSAL_UNKNOWN;
     f_refusal_channel = BMU_REFUSAL_NO_CHANNEL;
     f_rate_ok = true;
+    memset(f_link, 0, sizeof(f_link));
     f_wait_ret = ESP_OK;
     f_charge_count = 0;
 }
@@ -178,6 +180,15 @@ int bmu_vic_scan_get_devices(bmu_vic_device_t *out, int max)
 bool bmu_climate_is_available(void) { return f_climate_on; }
 float bmu_climate_get_temperature(void) { return f_temp; }
 uint32_t esp_get_free_heap_size(void) { return f_heap; }
+
+int ble_gap_conn_find(uint16_t conn, struct ble_gap_conn_desc *out)
+{
+    if (conn >= 16) return 1;
+    *out = {};
+    out->conn_handle = conn;
+    out->sec_state = f_link[conn];
+    return 0;
+}
 
 /* ── Timers ────────────────────────────────────────────────────────── */
 static struct { const char *name; void (*cb)(void *); bool running; uint64_t period; } f_timer[16];

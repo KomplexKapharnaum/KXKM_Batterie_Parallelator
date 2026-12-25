@@ -23,7 +23,7 @@ void test_d_short_overvoltage_cuts_without_error(void)
     TEST_ASSERT_EQUAL(BMU_CUT_OVERVOLTAGE, prot.cut_cause[0]);
     ticks(OVN - 2); /* OVN - 1 lectures au total */
     TEST_ASSERT_FALSE(prot.error_latched[0]);
-    set_v(0, MAX_V - 0.1);
+    set_v(0, BMU_OV_RETURN_VOLTAGE_MV / 1000.0 - 0.1);
     tick();
     expect_channel(0, BMU_STATE_DISCONNECTED, false); /* délai habituel */
     later();
@@ -159,6 +159,9 @@ void test_d_forced_channel_stops_every_automatic_closure(void)
     TEST_ASSERT_FALSE(bmu_protection_may_close(&prot, 0));
     chip[2].current_a = 0.0; /* cavalier retiré */
     spaced(N + 1);
+    TEST_ASSERT_FALSE_MESSAGE(mosfet_on(0) || mosfet_on(1), "alerte non confirmée");
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_end_forced(&prot));
+    spaced(1);
     TEST_ASSERT_TRUE(mosfet_on(0) && mosfet_on(1));
 }
 
@@ -471,6 +474,7 @@ static void overload_then_forced(void)
 {
     boot_all_closed();
     unconfirmed_overload();
+    no_current();
     later();
     ticks(2);
     for (int i = 0; i < NB_BAT; i++) chip[i].current_a = LIMIT_A + 0.5;
@@ -580,6 +584,277 @@ void test_d_refusal_cause_of_the_other_commands(void)
     expect_refusal(CMD_WEB_SWITCH, 1, false, BMU_REFUSAL_UNKNOWN, 1); /* OFF non confirmé */
 }
 
+/* ── Marche forcée : alerte tenue jusqu'au geste à l'écran ────────── */
+static esp_err_t end_forced(void)
+{
+    uint32_t ticket = 0;
+    esp_err_t result = ESP_FAIL;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_post(&prot, CMD_END_FORCED, 0, false, &ticket));
+    spaced(1);
+    TEST_ASSERT_TRUE(bmu_protection_get_result(&prot, ticket, &result));
+    return result;
+}
+
+void test_e_silent_sensor_keeps_the_alert_and_closes_nothing(void)
+{
+    two_closed_one_stray(0.6);
+    chip[2].read_errors = 1000000;
+    chip[2].read_error = ESP_FAIL;
+    spaced(3 * N);
+    TEST_ASSERT_TRUE_MESSAGE(prot.stray_current[2], "alerte tombée avec le capteur");
+    set_v(0, MIN_V - 0.1);
+    tick();
+    set_v(0, 27.0);
+    later();
+    spaced(3 * N);
+    TEST_ASSERT_FALSE_MESSAGE(mosfet_on(0), "refermeture sur un bus peut-être alimenté");
+}
+
+void test_e_low_current_keeps_the_alert(void)
+{
+    two_closed_one_stray(0.6);
+    chip[2].current_a = 0.0;
+    spaced(4 * N);
+    TEST_ASSERT_TRUE(prot.stray_current[2]);
+    prot.battery_voltages[0] = 27000;
+    set_v(0, MIN_V - 0.1);
+    tick();
+    set_v(0, 27.0);
+    later();
+    spaced(3 * N);
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+void test_e_screen_confirmation_ends_the_alert(void)
+{
+    two_closed_one_stray(0.6);
+    wire_queues();
+    set_v(0, MIN_V - 0.1);
+    tick();
+    set_v(0, 27.0);
+    TEST_ASSERT_EQUAL_MESSAGE(ESP_ERR_INVALID_STATE, end_forced(), "sous courant");
+    TEST_ASSERT_TRUE(prot.stray_current[2]);
+    chip[2].current_a = RELEASE_A + 0.01;
+    spaced(2 * N);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, end_forced());
+    chip[2].current_a = 0.0;
+    later();
+    spaced(N + 1);
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_EQUAL(ESP_OK, end_forced());
+    TEST_ASSERT_FALSE(prot.stray_current[2]);
+    spaced(1);
+    TEST_ASSERT_TRUE(mosfet_on(0));
+    TEST_ASSERT_EQUAL_MESSAGE(ESP_ERR_INVALID_STATE, end_forced(), "sans objet");
+}
+
+void test_e_confirmation_needs_a_measurement(void)
+{
+    two_closed_one_stray(0.6);
+    wire_queues();
+    chip[2].current_a = 0.0;
+    spaced(2 * N);
+    chip[2].read_errors = 1000000;
+    chip[2].read_error = ESP_FAIL;
+    spaced(2);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, end_forced());
+    TEST_ASSERT_TRUE(prot.stray_current[2]);
+    chip[2].read_errors = 0;
+    spaced(N);
+    TEST_ASSERT_EQUAL(ESP_OK, end_forced());
+}
+
+void test_e_forced_alert_survives_a_manual_on_and_is_not_persisted(void)
+{
+    two_closed_one_stray(0.6);
+    later();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 2, true));
+    TEST_ASSERT_TRUE(mosfet_on(2));
+    TEST_ASSERT_TRUE(prot.stray_current[2]);
+    boot();
+    TEST_ASSERT_FALSE(prot.stray_current[2]);
+}
+
+/* ── Fenêtre aveugle après une ouverture sur bus vidé ─────────────── */
+/* Voie 0 seule fermée, la 1 ouverte et prête (son délai passé). */
+static void only_channel0_closed(void)
+{
+    setUp();
+    pair();
+    boot_connected();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 1, false));
+    later();
+    spaced(2 * N);
+    prot.operator_off[1] = false;
+}
+
+void test_e_off_on_the_only_forced_channel_closes_nothing(void)
+{
+    only_channel0_closed();
+    TEST_ASSERT_FALSE(mosfet_on(1));
+    chip[0].current_a = 1.0; /* cavalier : le courant continue après l'OFF */
+    prot.operator_off[1] = true;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 0, false));
+    prot.operator_off[1] = false;
+    for (int k = 0; k < 4 * N; k++) {
+        spaced(1);
+        TEST_ASSERT_FALSE_MESSAGE(mosfet_on(1), "groupe fermé avant la détection");
+    }
+    TEST_ASSERT_TRUE(prot.stray_current[0]);
+}
+
+void test_e_emptied_bus_closes_after_the_observation(void)
+{
+    only_channel0_closed();
+    prot.operator_off[1] = true;
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 0, false));
+    prot.operator_off[1] = false;
+    spaced(1);
+    TEST_ASSERT_FALSE(mosfet_on(1));
+    spaced(N + 4); /* 500 ms de registre, puis N mesures */
+    TEST_ASSERT_TRUE(mosfet_on(1));
+}
+
+/* Des voies restent fermées : une seule mesure au-dessus sur une voie ouverte
+ * retient déjà la reconnexion d'une autre, sans lever l'alerte. */
+void test_e_first_reading_above_detection_suspends(void)
+{
+    setUp();
+    boot_all_closed();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 2, false));
+    chip[1].current_a = LIMIT_A + 0.5;
+    tick();
+    TEST_ASSERT_FALSE(mosfet_on(1));
+    chip[1].current_a = 0.0;
+    later();
+    chip[2].current_a = 1.0;
+    tick();
+    TEST_ASSERT_FALSE(prot.stray_current[2]);
+    TEST_ASSERT_FALSE_MESSAGE(mosfet_on(1), "refermée malgré la mesure suspecte");
+    chip[2].current_a = 0.0;
+    spaced(1);
+    TEST_ASSERT_TRUE(mosfet_on(1));
+}
+
+void test_e_normal_boot_is_not_delayed(void)
+{
+    setUp();
+    boot();
+    /* Sans le raccourci du banc : redémarrage, puis les cycles du délai */
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_init(&prot, ina, NB_BAT, tca, 1));
+    spaced(BMU_RECONNECT_DELAY_MS / 200);
+    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_FALSE(mosfet_on(i));
+    spaced(1); /* premier cycle après le délai */
+    for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_TRUE(mosfet_on(i));
+}
+
+/* ── Surtension : retour sous le seuil haut ───────────────────────── */
+static const double OV_RETURN_V = BMU_OV_RETURN_VOLTAGE_MV / 1000.0;
+
+static void overvoltage_cut_channel0(void)
+{
+    charger_on_channel0();
+    set_v(0, MAX_V + 0.05);
+    tick();
+    TEST_ASSERT_FALSE(mosfet_on(0));
+}
+
+void test_e_overvoltage_waits_for_the_high_return(void)
+{
+    overvoltage_cut_channel0();
+    TEST_ASSERT_TRUE(prot.ov_return_required[0]);
+    set_v(0, MAX_V - 0.2); /* retombée après isolement du chargeur */
+    later();
+    ticks(3);
+    TEST_ASSERT_FALSE_MESSAGE(mosfet_on(0), "refermée au-dessus du retour haut");
+    set_v(0, OV_RETURN_V - 0.1);
+    ticks(2);
+    TEST_ASSERT_TRUE(mosfet_on(0));
+    TEST_ASSERT_FALSE(prot.ov_return_required[0]);
+}
+
+void test_e_manual_on_lifts_the_high_return_and_charge_does_not(void)
+{
+    overvoltage_cut_channel0();
+    wire_queues();
+    set_v(0, MAX_V - 0.2);
+    set_v(1, MAX_V - 0.2);
+    later();
+    ticks(3);
+    int count = -1;
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, charge(&count));
+    TEST_ASSERT_TRUE(prot.ov_return_required[0]);
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 0, true));
+    TEST_ASSERT_TRUE(mosfet_on(0));
+    TEST_ASSERT_FALSE(prot.ov_return_required[0]);
+}
+
+void test_e_high_return_is_not_required_at_boot(void)
+{
+    setUp();
+    for (int i = 0; i < NB_BAT; i++) set_v(i, MAX_V - 0.1);
+    boot();
+    spaced(1);
+    TEST_ASSERT_TRUE(mosfet_on(0));
+}
+
+void test_e_screen_says_waiting_for_the_end_of_overvoltage(void)
+{
+    ui_channel_t c = ui_open_channel();
+    c.waiting_overvoltage = true;
+    TEST_ASSERT_EQUAL_STRING("Attente fin de surtension", ui_channel_view(&c).cause);
+    c.waiting_overvoltage = false;
+    TEST_ASSERT_EQUAL_STRING("En attente du groupe", ui_channel_view(&c).cause);
+}
+
+/* ── Coupure dès la première lecture au-dessus du seuil haut ──────── */
+void test_e_36v_reading_cuts_at_once(void)
+{
+    charger_on_channel0();
+    set_v(0, 36.0);
+    tick();
+    TEST_ASSERT_FALSE_MESSAGE(mosfet_on(0), "36 V laissés fermés");
+    TEST_ASSERT_FALSE(prot.error_latched[0]);
+    ticks(2);
+    TEST_ASSERT_TRUE(prot.error_latched[0]);
+}
+
+void test_e_parasite_reading_sets_no_cause_and_no_requirement(void)
+{
+    charger_on_channel0();
+    set_v(0, 27.0);
+    tick();
+    set_v(0, 36.0);
+    preempt_hook = low_reading_ends; /* la relecture redonne 27 V */
+    tick();
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_EQUAL(BMU_CUT_NONE, prot.cut_cause[0]);
+    TEST_ASSERT_FALSE(prot.ov_return_required[0] || prot.error_latched[0]);
+    later();
+    ticks(2);
+    TEST_ASSERT_TRUE(mosfet_on(0));
+}
+
+/* ── Mise en charge expirée ───────────────────────────────────────── */
+void test_e_expired_charge_restores_the_requirement(void)
+{
+    fleet_discharged();
+    later();
+    tick();
+    set_v(1, MIN_V + 1.1); /* hors de la fenêtre : ne fermera pas */
+    tick();
+    int count = -1;
+    TEST_ASSERT_EQUAL(ESP_OK, charge(&count));
+    TEST_ASSERT_EQUAL(2, count);
+    const int open = mosfet_on(0) ? 1 : 0;
+    TEST_ASSERT_FALSE(mosfet_on(open));
+    TEST_ASSERT_FALSE(prot.return_required[open]);
+    fake_us += (BMU_CHARGE_WAIT_MS + 1000) * 1000LL;
+    tick();
+    TEST_ASSERT_TRUE_MESSAGE(prot.return_required[open], "exigence perdue");
+    TEST_ASSERT_FALSE_MESSAGE(prot.return_required[1 - open], "voie fermée");
+}
+
 static void run_decision_tests(void)
 {
     RUN_TEST(test_d_short_overvoltage_cuts_without_error);
@@ -609,4 +884,20 @@ static void run_decision_tests(void)
     RUN_TEST(test_d_accepted_command_has_no_refusal);
     RUN_TEST(test_d_every_reachable_refusal_is_named);
     RUN_TEST(test_d_refusal_cause_of_the_other_commands);
+    RUN_TEST(test_e_silent_sensor_keeps_the_alert_and_closes_nothing);
+    RUN_TEST(test_e_low_current_keeps_the_alert);
+    RUN_TEST(test_e_screen_confirmation_ends_the_alert);
+    RUN_TEST(test_e_confirmation_needs_a_measurement);
+    RUN_TEST(test_e_forced_alert_survives_a_manual_on_and_is_not_persisted);
+    RUN_TEST(test_e_off_on_the_only_forced_channel_closes_nothing);
+    RUN_TEST(test_e_emptied_bus_closes_after_the_observation);
+    RUN_TEST(test_e_first_reading_above_detection_suspends);
+    RUN_TEST(test_e_normal_boot_is_not_delayed);
+    RUN_TEST(test_e_overvoltage_waits_for_the_high_return);
+    RUN_TEST(test_e_manual_on_lifts_the_high_return_and_charge_does_not);
+    RUN_TEST(test_e_high_return_is_not_required_at_boot);
+    RUN_TEST(test_e_screen_says_waiting_for_the_end_of_overvoltage);
+    RUN_TEST(test_e_36v_reading_cuts_at_once);
+    RUN_TEST(test_e_parasite_reading_sets_no_cause_and_no_requirement);
+    RUN_TEST(test_e_expired_charge_restores_the_requirement);
 }

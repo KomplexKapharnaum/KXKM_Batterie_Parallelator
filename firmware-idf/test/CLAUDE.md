@@ -27,8 +27,8 @@ is checked on every build (values in the `Makefile`).
 
 | Suite | Cases | Compiles (production) | Subject |
 |-------|:-----:|-----------------------|---------|
-| `test_overcurrent` | 251 | `bmu_i2c`, `bmu_climate`, `bmu_rint.cpp`, `bmu_ina237`, `bmu_tca9535`, `bmu_battery_manager`, `bmu_i2c_hotplug`, `bmu_protection_store`, `bmu_protection` | protection, drivers, hotplug, R_int sequence |
-| `test_security` | 49 | `bmu_ble_logic.h`, `bmu_ui_logic.h` | BLE pairing rules, screen state/action rules |
+| `test_overcurrent` | 265 | `bmu_i2c`, `bmu_climate`, `bmu_rint.cpp`, `bmu_ina237`, `bmu_tca9535`, `bmu_battery_manager`, `bmu_i2c_hotplug`, `bmu_protection_store`, `bmu_protection` | protection, drivers, hotplug, R_int sequence |
+| `test_security` | 51 | `bmu_ble_logic.h`, `bmu_ui_logic.h` | BLE pairing rules, screen state/action rules |
 | `test_soh_features` | 18 | `bmu_soh_window.h` | SOH model inputs against the training scripts |
 | `test_health_score` | 9 | `bmu_i2c.cpp` | device health score |
 | `test_snapshot` | 4 | protection sources | snapshot published to screen and BLE |
@@ -40,8 +40,8 @@ is checked on every build (values in the `Makefile`).
 | `test_ble_soh` | 7 | `bmu_ble_battery_svc.cpp` | byte layout of characteristic 0x003A |
 | `test_config_labels` | 10 | `bmu_config.cpp` | battery labels and their file |
 | `test_i2c_bitbang` | 8 | `bmu_i2c_bitbang.c` | wire protocol against a simulated slave |
-| `test_ble_notify` | 29 | battery, system, control, park services, SmartShunt | who is notified, park state, refusals, pairing state |
-| `test_ble_frames` | 2 | the same | every readable value of 33 cases against `frames/ble_frames_v1.json` |
+| `test_ble_notify` | 31 | battery, system, control, park services, SmartShunt | who is notified, park state, refusals, pairing state |
+| `test_ble_frames` | 2 | the same | every readable value of 34 cases against `frames/ble_frames_v1.json` |
 
 How they reach the code without changing it:
 

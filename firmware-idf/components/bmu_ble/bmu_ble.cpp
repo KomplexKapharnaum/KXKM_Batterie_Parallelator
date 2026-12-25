@@ -78,6 +78,8 @@ static ble_store_write_fn  *s_store_write = NULL;
 static ble_store_read_fn   *s_store_read = NULL;
 static ble_store_delete_fn *s_store_delete = NULL;
 static std::atomic<int>     s_forget{BMU_BLE_FORGET_IDLE};
+/* Caractéristique Service Changed ; 0 : inconnue, rien n'est filtré pour elle */
+static std::atomic<uint16_t> s_svc_changed_handle{0};
 
 /* Liaison retirée pour un réappairage, rendue s'il n'aboutit pas. */
 typedef struct {
@@ -135,6 +137,22 @@ static bool bonded_in_store(const ble_addr_t *addr)
            s_store_read(BLE_STORE_OBJ_TYPE_OUR_SEC, &key, &value) == 0;
 }
 
+/* L'abonnement enregistré ne diffère-t-il que par la marque « valeur changée » ?
+ * Lu par le rappel de lecture, comme bonded_in_store(). */
+static bool only_marks_a_change(const struct ble_store_value_cccd *cccd)
+{
+    const uint16_t changed_handle = s_svc_changed_handle.load();
+    if (changed_handle == 0) return false;
+    union ble_store_key key = {};
+    union ble_store_value value = {};
+    key.cccd.peer_addr = cccd->peer_addr;
+    key.cccd.chr_val_handle = cccd->chr_val_handle;
+    const bool exists = s_store_read(BLE_STORE_OBJ_TYPE_CCCD, &key, &value) == 0;
+    return ble_cccd_write_is_change_mark(exists, value.cccd.flags, value.cccd.value_changed,
+                                         cccd->flags, cccd->value_changed,
+                                         cccd->chr_val_handle == changed_handle);
+}
+
 /* Écritures du stockage, filtrées par type (règles : ble_store_verdict). */
 static int store_write_filtered(int obj_type, const union ble_store_value *val)
 {
@@ -178,6 +196,7 @@ static int store_write_filtered(int obj_type, const union ble_store_value *val)
     case BLE_STORE_REFUSE: return BLE_HS_EREJECT;
     default:               break;
     }
+    if (r.kind == BLE_REC_CCCD && only_marks_a_change(&val->cccd)) return 0;
     if (r.kind == BLE_REC_KEY) {
         /* La pile n'écrit pas en NVS une entrée remplacée (nombre inchangé) :
          * l'ancienne est supprimée d'abord. */
@@ -671,6 +690,7 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
         ble_link_remove(&s_links, event->disconnect.conn.conn_handle);
         portEXIT_CRITICAL(&s_sec_mux);
         bmu_ble_control_on_disconnect(event->disconnect.conn.conn_handle);
+        bmu_ble_park_on_disconnect(event->disconnect.conn.conn_handle);
         bond_settle(event->disconnect.conn.conn_handle, true);
         s_connected_count.fetch_sub(1);
         ESP_LOGI(TAG, "Client deconnecte (reason=0x%02x, total=%d)",
@@ -764,11 +784,32 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
         bmu_ble_control_on_subscribe(event->subscribe.conn_handle,
                                      event->subscribe.attr_handle,
                                      event->subscribe.cur_notify);
+        bmu_ble_park_on_subscribe(event->subscribe.conn_handle,
+                                  event->subscribe.attr_handle,
+                                  event->subscribe.cur_notify);
         return 0;
 
     default:
         return 0;
     }
+}
+
+/* La table peut avoir changé avec le firmware : les appareils liés, qui la
+ * gardent en mémoire, sont invités à la redécouvrir à leur prochaine
+ * connexion. Fait à chaque démarrage, la marque ne tenant qu'en RAM. */
+static void announce_service_changed(void)
+{
+    static const ble_uuid16_t gatt_svc = BLE_UUID16_INIT(0x1801);
+    static const ble_uuid16_t changed_chr =
+        BLE_UUID16_INIT(BLE_SVC_GATT_CHR_SERVICE_CHANGED_UUID16);
+    uint16_t handle = 0;
+    const int rc = ble_gatts_find_chr(&gatt_svc.u, &changed_chr.u, NULL, &handle);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Service Changed introuvable rc=%d", rc);
+        return;
+    }
+    s_svc_changed_handle.store(handle);
+    ble_svc_gatt_changed(0x0001, 0xFFFF);
 }
 
 /* ── Callbacks host sync/reset ───────────────────────────────────── */
@@ -790,6 +831,7 @@ static void on_sync(void)
                  addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], addr_type);
     }
 
+    announce_service_changed();
     start_advertising();
 }
 

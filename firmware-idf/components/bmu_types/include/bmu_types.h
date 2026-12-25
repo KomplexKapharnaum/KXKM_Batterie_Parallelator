@@ -165,6 +165,7 @@ typedef enum {
     CMD_RESET_STORE,            /**< Mémoire des verrous illisible ou perdue */
     CMD_ACK_OVERLOAD,           /**< Acquittement surcharge parc (écran) */
     CMD_CHARGE_FLEET,           /**< Mise en charge du parc : lève le seuil de retour */
+    CMD_END_FORCED,             /**< « Marche forcée terminée » (écran seulement) */
 } bmu_cmd_type_t;
 
 typedef struct {

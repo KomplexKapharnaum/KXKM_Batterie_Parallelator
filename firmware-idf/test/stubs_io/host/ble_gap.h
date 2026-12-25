@@ -29,6 +29,9 @@ struct ble_hs_adv_fields {
     const uint8_t *mfg_data;
     uint8_t mfg_data_len;
 };
+struct ble_gap_sec_state { unsigned encrypted:1, authenticated:1, bonded:1, key_size:5; };
+struct ble_gap_conn_desc { struct ble_gap_sec_state sec_state; uint16_t conn_handle; };
+int ble_gap_conn_find(uint16_t handle, struct ble_gap_conn_desc *out_desc);
 typedef int ble_gap_event_fn(struct ble_gap_event *event, void *arg);
 int ble_gap_disc(uint8_t own_addr_type, int32_t duration_ms, const struct ble_gap_disc_params *params,
                  ble_gap_event_fn *cb, void *arg);

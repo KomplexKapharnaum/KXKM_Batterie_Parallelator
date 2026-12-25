@@ -327,6 +327,7 @@ static void park_frames(void)
         if (f_prot.close_fail[i] >= 3) flags |= 0x04;
         if (f_prot.stray_current[i]) flags |= 0x08;
         if (f_prot.return_required[i] && f_prot.battery_voltages[i] < BMU_RETURN_VOLTAGE_MV) flags |= 0x10;
+        if (f_prot.ov_return_required[i] && f_prot.battery_voltages[i] >= BMU_OV_RETURN_VOLTAGE_MV) flags |= 0x10;
         if (f_prot.pending_mask & (1u << i)) flags |= 0x20;
         if (f_ina[i].ready && !tca.lost && tca.dev != NULL) flags |= 0x40;
         if (f_prot.channel_hold[i]) flags |= 0x80;
@@ -600,6 +601,13 @@ static void build_frames(void)
     x_status[0] = 1; x_status[1] = 3; x_status[2] = 0;
     begin_case("charge_fleet_accepted"); status_frame(); session_frame(); end_case();
 
+    park(4);
+    f_prot.battery_state[1] = BMU_STATE_DISCONNECTED;
+    f_prot.battery_voltages[1] = BMU_OV_RETURN_VOLTAGE_MV + 100;
+    f_prot.ov_return_required[1] = true;
+    f_prot.cut_cause[1] = BMU_CUT_OVERVOLTAGE;
+    begin_case("waiting_overvoltage"); all_frames(); end_case();
+
     s_json += "\n ]\n}\n";
 }
 
@@ -634,7 +642,7 @@ void test_every_field_of_every_case_matches_its_inputs(void)
 
 void test_frames_are_those_of_the_versioned_file(void)
 {
-    TEST_ASSERT_TRUE_MESSAGE(s_json.find("charge_fleet_accepted") != std::string::npos,
+    TEST_ASSERT_TRUE_MESSAGE(s_json.find("waiting_overvoltage") != std::string::npos,
                              "génération incomplète");
     if (getenv("FRAMES_WRITE") != NULL) {
         write_file(VERSIONED, s_json);

@@ -29,7 +29,7 @@
 #define BMU_WIRE_CH_OFF_UNCONFIRMED   0x02
 #define BMU_WIRE_CH_SET_ASIDE         0x04
 #define BMU_WIRE_CH_STRAY             0x08
-#define BMU_WIRE_CH_WAITING_RETURN    0x10
+#define BMU_WIRE_CH_WAITING_RETURN    0x10 /**< Retour bas ou haut, selon la cause */
 #define BMU_WIRE_CH_ON_PENDING        0x20
 #define BMU_WIRE_CH_PRESENT           0x40
 #define BMU_WIRE_CH_HELD              0x80 /**< Capteur ou TCA9535 muet */

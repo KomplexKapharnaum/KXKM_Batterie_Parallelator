@@ -7,8 +7,8 @@ set -u
 file=$1
 
 case $2 in
-    liion_7s)   chem=CONFIG_BMU_CHEMISTRY_LIION_7S;   max=29400; ret=25200 ;;
-    lifepo4_8s) chem=CONFIG_BMU_CHEMISTRY_LIFEPO4_8S; max=29200; ret=25600 ;;
+    liion_7s)   chem=CONFIG_BMU_CHEMISTRY_LIION_7S;   max=29400; ret=25200; ovret=28900 ;;
+    lifepo4_8s) chem=CONFIG_BMU_CHEMISTRY_LIFEPO4_8S; max=29200; ret=25600; ovret=28000 ;;
     *) echo "unknown profile: $2"; exit 2 ;;
 esac
 
@@ -34,6 +34,7 @@ expect "$chem=y"
 expect "CONFIG_BMU_MIN_VOLTAGE_MV=24000"
 expect "CONFIG_BMU_MAX_VOLTAGE_MV=$max"
 expect "CONFIG_BMU_RETURN_VOLTAGE_MV=$ret"
+expect "CONFIG_BMU_OV_RETURN_VOLTAGE_MV=$ovret"
 expect "CONFIG_BMU_MAX_CURRENT_MA=10000"
 expect "CONFIG_BMU_OVERCURRENT_FACTOR=1400"
 expect "CONFIG_BMU_VOLTAGE_DIFF_MV=500"

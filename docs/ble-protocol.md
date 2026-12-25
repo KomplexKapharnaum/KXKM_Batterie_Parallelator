@@ -11,6 +11,20 @@ only.
 
 All integers are little-endian, structures are packed.
 
+## Changes since the first version of format 1
+
+Byte layouts, lengths, UUIDs, handles and enum values are unchanged. What
+changes for an application:
+
+| Item | Before | Now |
+|------|--------|-----|
+| 0x003E read | open | authenticated link only |
+| 0x003E notification | every subscriber | authenticated subscribers only |
+| Channel flag 0x08, 0x003B bit 2, park flag 0x08 | cleared by itself (low current, silent sensor) | holds until confirmed on the screen or reboot |
+| Channel flag 0x10 | waiting for the low return threshold | waiting for the low return (cause 1) or the high return (cause 2) |
+| Cause of the last cut after an overvoltage | set at the cut | set only if a re-read confirms it; else 0 |
+| Service Changed | never | indicated to bonded devices at each boot |
+
 ## Discovery
 
 | Item | Value |
@@ -25,10 +39,15 @@ The same name is shown on the BMU screen (top left). The device name is read at
 boot: a rename over 0x0038 shows up after a reboot.
 
 When the Victron Instant Readout advertising is running (it needs a 32-digit
-key in `CONFIG_BMU_VICTRON_BLE_KEY`, empty by default), two of its three
-rotation slots replace the advertising data with a 6-character name, `K-XXXX`,
-so that it fits next to the manufacturer data. It is not a prefix of the full
-name: match on the Battery service UUID, not on the name.
+key in `CONFIG_BMU_VICTRON_BLE_KEY`, empty by default), the advertising data
+rotates every 500 ms: full name as above, then two Victron slots with a
+6-character name, `K-XXXX`, so that it fits next to the manufacturer data.
+`K-XXXX` is not a prefix of the full name: match on the Battery service UUID,
+not on the name.
+
+After a firmware update, bonded devices are told to rediscover the services
+("Service Changed", at each boot). Not verified with a phone: if the Park
+service is missing, forget the device in the phone settings and pair again.
 
 ## Links and security
 
@@ -41,9 +60,13 @@ name: match on the Battery service UUID, not on the name.
   codes close the window.
 - A link that is not paired is dropped after 30 s, or after 5 s when the window
   is closed and a bonded device is connected.
-- **Every read is open**, without pairing. **Every write** needs an encrypted,
-  authenticated link with a 16-byte key (ATT error 0x05, 0x0C or 0x0F
-  otherwise).
+- **Reads are open**, without pairing, **except 0x003E**, which needs an
+  encrypted, authenticated link with a 16-byte key, to read and to be notified.
+  Of the pairing state, an unpaired device only sees "window open" (bit 0x10 of
+  0x003C). Do not read 0x003E before pairing: the security request it triggers,
+  with the window closed, gets the link dropped.
+- **Every write** needs the same authenticated link (ATT error 0x05, 0x0C or
+  0x0F otherwise).
 - No BLE write acknowledges an ERROR or a fleet overload: screen only.
 
 ## UUIDs
@@ -59,7 +82,8 @@ Flags: R = read, N = notify, W = write (authenticated).
 
 ## Notifications
 
-- The stack sends to the links that subscribed, and only to them.
+- The stack sends to the links that subscribed, and only to them; 0x003E only
+  to the authenticated ones.
 - A notification carries at most MTU - 3 bytes (20 with the default MTU of 23);
   a longer value is **truncated**. Negotiate a larger MTU (the firmware
   prefers 256) or treat a short notification as "changed" and read the value.
@@ -260,7 +284,7 @@ Park flags:
 | 0x01 | fleet overload latched: everything stays open until acknowledged on the screen |
 | 0x02 | latch store lost: nothing closes (action 3) |
 | 0x04 | a removed board awaits confirmation (action 2, any channel of a board set in byte 2) |
-| 0x08 | automatic closing suspended (a channel conducts out of command) |
+| 0x08 | automatic closing suspended (latched alert on a channel). Short suspensions of about 1.5 s after an opening are not published |
 | 0x10 | pairing window open |
 | 0x20 | a channel is open for an R_int measurement |
 
@@ -285,8 +309,8 @@ Channel flags:
 | 0x01 | operator stop |
 | 0x02 | opening not confirmed: may still conduct |
 | 0x04 | set aside after failed closings |
-| 0x08 | conducting out of command (forced jumper or stuck MOSFET). Its absence does not prove anything below 500 mA |
-| 0x10 | waiting for the return threshold |
+| 0x08 | conducting out of command (forced jumper or stuck MOSFET). **Latched**: stays with no current until "marche forcee terminee" on the screen, or a reboot; no BLE command clears it. It may then be commanded closed (manual ON). Its absence does not prove anything below 500 mA |
+| 0x10 | waiting for a return threshold: the low one (cause of the last cut 1, undervoltage) or the high one (cause 2, overvoltage: 28.9 V Li-ion 7S, 28.0 V LiFePO4 8S, not published) |
 | 0x20 | ON accepted, waiting for the group |
 | 0x40 | present on the bus (sensor ready, board answering) |
 | 0x80 | held open: sensor or board silent |
@@ -300,7 +324,10 @@ Cut and ERROR cause: 0 none or unknown, 1 undervoltage, 2 overvoltage,
 8 topology, 9 operator, 10 fleet overload, 11 too many cuts, 12 closing not
 confirmed, 13 R_int measurement.
 
-### 0x003E last refusal and pairing, 11 bytes
+### 0x003E last refusal and pairing, 11 bytes (authenticated)
+
+R N, flags read-encrypted and read-authenticated. Subscribing does not send the
+current value: read it once after pairing.
 
 | Offset | Type | Field |
 |--------|------|-------|

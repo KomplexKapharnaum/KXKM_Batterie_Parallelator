@@ -51,6 +51,7 @@ void tearDown(void)
     for (uint16_t c = 1; c <= 8; c++) {
         subscribe(c, false);
         bmu_ble_control_on_disconnect(c);
+        bmu_ble_park_on_disconnect(c);
     }
     for (int i = 0; i < 64; i++) f_result[i] = {true, ESP_OK};
     fire("ble_cmd_wait");
@@ -181,7 +182,7 @@ static uint8_t ch_flags(int ch) { return channel_byte(ch, 1); }
 
 void test_park_is_readable_without_pairing(void)
 {
-    for (uint16_t s = 0x3C; s <= 0x3E; s++) {
+    for (uint16_t s = 0x3C; s <= 0x3D; s++) {
         TEST_ASSERT_EQUAL_HEX(BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, chr(PARK, s)->flags);
     }
 }
@@ -401,19 +402,66 @@ void test_pairing_state_is_published_without_secret(void)
     const uint8_t open[6] = {1, 0x2C, 0x01, 2, 1, 3};
     TEST_ASSERT_EQUAL_UINT8_ARRAY(open, session() + 5, 6);
 }
-void test_session_is_notified_on_change_only(void)
+/* ── 0x003E : réservé aux liens authentifiés ───────────────────────── */
+static void link_is(uint16_t conn, bool encrypted, bool authenticated, int key_size)
 {
-    const uint16_t h = handle(PARK, 0x3E);
+    f_link[conn].encrypted = encrypted;
+    f_link[conn].authenticated = authenticated;
+    f_link[conn].key_size = key_size;
+}
+static void watch_session(uint16_t conn, bool on)
+{
+    bmu_ble_park_on_subscribe(conn, handle(PARK, 0x3E), on);
+}
+static int sent_to(uint16_t conn)
+{
+    int n = 0;
+    for (int i = 0; i < f_nb_sent; i++) {
+        n += f_sent[i].conn == conn && f_sent[i].handle == handle(PARK, 0x3E);
+    }
+    return n;
+}
+
+void test_session_read_needs_an_authenticated_link(void)
+{
+    TEST_ASSERT_EQUAL_HEX(BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC |
+                          BLE_GATT_CHR_F_READ_AUTHEN | BLE_GATT_CHR_F_NOTIFY,
+                          chr(PARK, 0x3E)->flags);
+    TEST_ASSERT_EQUAL(16, chr(PARK, 0x3E)->min_key_size);
+}
+void test_session_is_never_notified_to_an_unauthenticated_link(void)
+{
+    link_is(1, false, false, 0);
+    link_is(2, true, false, 16); /* chiffré sans code */
+    link_is(3, true, true, 7);   /* clé courte */
+    for (uint16_t c = 1; c <= 3; c++) watch_session(c, true);
+    fire("ble_park");
+    f_pairing.bonds = 2;
+    fire("ble_park");
+    TEST_ASSERT_EQUAL(0, f_nb_sent);
+    TEST_ASSERT_EQUAL_MESSAGE(0, updates_of(handle(PARK, 0x3E)), "diffusé par la pile à tous");
+}
+void test_session_is_notified_to_authenticated_subscribers_on_change(void)
+{
+    link_is(4, true, true, 16);
+    link_is(5, true, true, 16);
+    watch_session(4, true);
     fire("ble_park");
     fire("ble_park");
-    TEST_ASSERT_EQUAL(1, updates_of(h));
+    TEST_ASSERT_EQUAL(1, sent_to(4));
+    TEST_ASSERT_EQUAL(11, f_sent[0].len);
+    TEST_ASSERT_EQUAL(0, sent_to(5)); /* pas abonné */
     f_pairing.bonds = 1;
     fire("ble_park");
-    TEST_ASSERT_EQUAL(2, updates_of(h));
+    TEST_ASSERT_EQUAL(2, sent_to(4));
     f_rate_ok = false;
     send_switch(1, 0, 1);
     fire("ble_park");
-    TEST_ASSERT_EQUAL(3, updates_of(h));
+    TEST_ASSERT_EQUAL(3, sent_to(4));
+    bmu_ble_park_on_disconnect(4);
+    f_pairing.bonds = 2;
+    fire("ble_park");
+    TEST_ASSERT_EQUAL(3, sent_to(4));
 }
 
 int main(void)
@@ -455,6 +503,8 @@ int main(void)
     RUN_TEST(test_deferred_refusal_is_recorded_when_it_falls);
     RUN_TEST(test_refusal_counter_skips_zero);
     RUN_TEST(test_pairing_state_is_published_without_secret);
-    RUN_TEST(test_session_is_notified_on_change_only);
+    RUN_TEST(test_session_read_needs_an_authenticated_link);
+    RUN_TEST(test_session_is_never_notified_to_an_unauthenticated_link);
+    RUN_TEST(test_session_is_notified_to_authenticated_subscribers_on_change);
     return UNITY_END();
 }

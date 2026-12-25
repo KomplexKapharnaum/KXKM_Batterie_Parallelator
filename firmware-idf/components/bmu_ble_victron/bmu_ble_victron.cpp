@@ -15,6 +15,7 @@
 
 #include "bmu_ble_victron.h"
 #include "bmu_ble.h"
+#include "bmu_ble_logic.h"
 #include "bmu_vedirect.h"
 #include "bmu_config.h"
 #include "bmu_protection.h"
@@ -189,8 +190,19 @@ static void adv_rotate_cb(void *arg)
     (void)arg;
     s_adv_slot = (s_adv_slot + 1) % 3;
 
-    /* Slot 0: KXKM-BMU (let existing BLE advertising handle it) */
-    if (s_adv_slot == 0) return;
+    /* Slot 0 : l'annonce normale, remise en place après les créneaux Victron */
+    if (s_adv_slot == 0) {
+        char full_name[BLE_NAME_SIZE];
+        bmu_ble_compose_name(full_name, sizeof(full_name), BLE_NAME_MAX);
+        struct ble_hs_adv_fields normal = {};
+        normal.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+        normal.name = (const uint8_t *)full_name;
+        normal.name_len = strlen(full_name);
+        normal.name_is_complete = 1;
+        const int rc_normal = ble_gap_adv_set_fields(&normal);
+        if (rc_normal != 0) ESP_LOGW(TAG, "adv_set_fields FAILED rc=%d slot=0", rc_normal);
+        return;
+    }
 
     uint8_t mfr_data[20] = {};
     int mfr_len = 0;

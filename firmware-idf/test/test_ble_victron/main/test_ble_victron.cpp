@@ -60,7 +60,7 @@ int ble_gap_adv_set_fields(const struct ble_hs_adv_fields *f)
     s_name_len = f->name_len;
     memset(s_name, 0, sizeof(s_name));
     memcpy(s_name, f->name, f->name_len);
-    memcpy(s_mfr, f->mfg_data, f->mfg_data_len);
+    if (f->mfg_data_len) memcpy(s_mfr, f->mfg_data, f->mfg_data_len);
     return 0;
 }
 
@@ -183,11 +183,14 @@ void test_without_sensor_no_measure_is_advertised(void)
     const uint8_t zeros[10] = {};
     TEST_ASSERT_EQUAL_UINT8_ARRAY(zeros, s_mfr + 8, 10);
 }
-void test_first_slot_of_the_rotation_leaves_the_advertisement_alone(void)
+void test_first_slot_restores_the_normal_advertisement(void)
 {
+    battery_slot();
     s_adv_slot = 2;
     s_timer_cb(NULL);
-    TEST_ASSERT_EQUAL(0, s_sets);
+    TEST_ASSERT_EQUAL(2, s_sets);
+    TEST_ASSERT_EQUAL_UINT8(0, s_mfr_len);
+    TEST_ASSERT_EQUAL_STRING("KXKM-BMU-kxkm-bmu-D4E2", s_name);
 }
 void test_counter_advances_with_each_advertisement(void)
 {
@@ -216,7 +219,7 @@ int main(void)
     RUN_TEST(test_solar_advertisement_carries_the_vedirect_values);
     RUN_TEST(test_without_vedirect_the_solar_slot_sends_an_empty_battery_record);
     RUN_TEST(test_without_sensor_no_measure_is_advertised);
-    RUN_TEST(test_first_slot_of_the_rotation_leaves_the_advertisement_alone);
+    RUN_TEST(test_first_slot_restores_the_normal_advertisement);
     RUN_TEST(test_counter_advances_with_each_advertisement);
     RUN_TEST(test_name_is_shortened_to_fit_the_packet);
     return UNITY_END();

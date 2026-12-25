@@ -1,7 +1,9 @@
 /**
  * @file bmu_ble_park_svc.cpp
  * @brief Service GATT « parc » : ce que l'écran affiche et que les autres
- *        services ne disent pas. Lecture et notification, sans appairage.
+ *        services ne disent pas. Lecture et notification ; 0x003C et 0x003D
+ *        sans appairage (seul « fenêtre ouverte » y dit l'appairage), 0x003E
+ *        sur un lien authentifié.
  *
  * UUIDs : service 0x0004, résumé 0x003C (18 octets), voies 0x003D (2 + 5 x
  * nombre de voies), dernier refus et appairage 0x003E (11 octets). 0x003C et
@@ -16,6 +18,7 @@
 #if CONFIG_BMU_BLE_ENABLED
 
 #include "bmu_ble_internal.h"
+#include "bmu_ble_logic.h"
 #include "bmu_ble_wire.h"
 #include "bmu_config.h"
 #include "bmu_protection.h"
@@ -121,9 +124,11 @@ static uint16_t build_channels(park_channels_t *out)
         if (prot->off_unconfirmed[i]) f |= BMU_WIRE_CH_OFF_UNCONFIRMED;
         if (prot->close_fail[i] >= BMU_CLOSE_FAIL_MAX) f |= BMU_WIRE_CH_SET_ASIDE;
         if (prot->stray_current[i]) f |= BMU_WIRE_CH_STRAY;
-        /* Même règle que l'écran */
-        if (prot->return_required[i] &&
-            bmu_protection_get_voltage(prot, i) < BMU_RETURN_VOLTAGE_MV) {
+        /* Même règle que l'écran. Retour bas (cause : sous-tension) ou retour
+         * haut (cause : surtension) */
+        const float v_mv = bmu_protection_get_voltage(prot, i);
+        if ((prot->return_required[i] && v_mv < BMU_RETURN_VOLTAGE_MV) ||
+            (prot->ov_return_required[i] && v_mv >= BMU_OV_RETURN_VOLTAGE_MV)) {
             f |= BMU_WIRE_CH_WAITING_RETURN;
         }
         if (prot->pending_mask & (1u << i)) f |= BMU_WIRE_CH_ON_PENDING;
@@ -241,6 +246,47 @@ static int session_access_cb(uint16_t conn, uint16_t attr,
                ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
+/* ── Abonnés de 0x003E ───────────────────────────────────────────── */
+/* La pile ne vérifie pas les droits de lecture d'une notification, et
+ * l'abonnement s'écrit sans chiffrement : ble_gatts_chr_updated() enverrait la
+ * valeur à un inconnu. Envoi explicite aux seuls liens authentifiés. */
+static portMUX_TYPE s_session_mux = portMUX_INITIALIZER_UNLOCKED;
+static ble_subs_t   s_session_subs = {};
+
+void bmu_ble_park_on_subscribe(uint16_t conn, uint16_t attr_handle, bool notify)
+{
+    if (s_session_val_handle == 0 || attr_handle != s_session_val_handle) return;
+    portENTER_CRITICAL(&s_session_mux);
+    ble_subs_set(&s_session_subs, conn, notify);
+    portEXIT_CRITICAL(&s_session_mux);
+}
+
+void bmu_ble_park_on_disconnect(uint16_t conn)
+{
+    portENTER_CRITICAL(&s_session_mux);
+    ble_subs_set(&s_session_subs, conn, false);
+    portEXIT_CRITICAL(&s_session_mux);
+}
+
+static bool link_authenticated(uint16_t conn)
+{
+    struct ble_gap_conn_desc desc;
+    return ble_gap_conn_find(conn, &desc) == 0 && desc.sec_state.encrypted &&
+           desc.sec_state.authenticated && desc.sec_state.key_size >= BLE_KEY_SIZE;
+}
+
+static void send_session(const park_session_t *session)
+{
+    portENTER_CRITICAL(&s_session_mux);
+    const ble_subs_t subs = s_session_subs;
+    portEXIT_CRITICAL(&s_session_mux);
+    for (int i = 0; i < BLE_LOGIC_MAX_LINKS; i++) {
+        if (!subs.used[i] || !link_authenticated(subs.conn[i])) continue;
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(session, sizeof(*session));
+        if (om) ble_gatts_notify_custom(subs.conn[i], s_session_val_handle, om);
+    }
+}
+
 /* ── Notification sur changement, au plus une par seconde ────────── */
 /* Dernières valeurs annoncées ; touchées par le seul timer (et au démarrage,
  * timer arrêté). */
@@ -268,7 +314,7 @@ static void notify_timer_cb(void *arg)
     park_session_t session; /* change chaque seconde fenêtre ouverte */
     build_session(&session);
     if (!s_last_valid || memcmp(&session, &s_last_session, sizeof(session)) != 0) {
-        if (s_session_val_handle != 0) ble_gatts_chr_updated(s_session_val_handle);
+        if (s_session_val_handle != 0) send_session(&session);
     }
     s_last_session = session;
     s_last_channels = channels;
@@ -306,7 +352,9 @@ const struct ble_gatt_svc_def *bmu_ble_park_svc_defs(void)
         s_park_chr_defs[1].val_handle = &s_channels_val_handle;
         s_park_chr_defs[2].uuid       = &s_session_chr_uuid.u;
         s_park_chr_defs[2].access_cb  = session_access_cb;
-        s_park_chr_defs[2].flags      = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY;
+        s_park_chr_defs[2].flags      = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC |
+                                        BLE_GATT_CHR_F_READ_AUTHEN | BLE_GATT_CHR_F_NOTIFY;
+        s_park_chr_defs[2].min_key_size = 16;
         s_park_chr_defs[2].val_handle = &s_session_val_handle;
 
         s_park_svc[0].type            = BLE_GATT_SVC_TYPE_PRIMARY;

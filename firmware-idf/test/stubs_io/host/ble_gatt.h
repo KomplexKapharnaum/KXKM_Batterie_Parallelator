@@ -13,6 +13,8 @@ typedef struct { ble_uuid_t u; uint8_t value[16]; } ble_uuid128_t;
 #define BLE_GATT_CHR_F_READ          0x0002
 #define BLE_GATT_CHR_F_WRITE         0x0008
 #define BLE_GATT_CHR_F_NOTIFY        0x0010
+#define BLE_GATT_CHR_F_READ_ENC      0x0200
+#define BLE_GATT_CHR_F_READ_AUTHEN   0x0400
 #define BLE_GATT_CHR_F_WRITE_ENC     0x1000
 #define BLE_GATT_CHR_F_WRITE_AUTHEN  0x2000
 #define BLE_GATT_SVC_TYPE_PRIMARY    1

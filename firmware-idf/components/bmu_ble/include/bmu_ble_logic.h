@@ -484,6 +484,20 @@ static inline ble_store_verdict_t ble_store_verdict(const ble_record_t *r)
     }
 }
 
+/**
+ * Écriture d'un abonnement qui ne fait que poser la marque « valeur changée » :
+ * à ne pas transmettre au stockage. La pile la repose à chaque notification
+ * pour les pairs absents, et chaque écriture relit toutes les entrées NVS sous
+ * le verrou de l'hôte. La marque ne sert qu'à renvoyer la valeur à la
+ * reconnexion ; seul Service Changed en a besoin.
+ */
+static inline bool ble_cccd_write_is_change_mark(bool exists, uint16_t old_flags, bool old_changed,
+                                                 uint16_t new_flags, bool new_changed,
+                                                 bool is_service_changed)
+{
+    return exists && !is_service_changed && old_flags == new_flags && !old_changed && new_changed;
+}
+
 /* ── Suppressions ────────────────────────────────────────────────── */
 
 /*

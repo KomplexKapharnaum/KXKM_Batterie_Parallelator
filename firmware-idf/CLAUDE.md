@@ -57,11 +57,14 @@ and NimBLE have their own tasks. The task watchdog (15 s) panics and reboots.
 - States: CONNECTED, DISCONNECTED, RECONNECTING, ERROR, LOCKED.
 - ERROR is latched and acknowledged on the screen only. The reason of the
   latch is kept in RAM and shown in the channel detail (unknown after a reboot).
-- Overvoltage: a channel is cut on the first reading above the profile high cut.
-  It latches ERROR only if the overvoltage is read on
-  `CONFIG_BMU_OVERVOLTAGE_CONFIRM_CYCLES` (5, about 1 s) consecutive cycles;
-  otherwise it is an ordinary cut with the usual reconnect delay. Above
-  30,000 mV, ERROR on an immediate re-read, whatever the profile.
+- Overvoltage: a channel is cut on the first reading above the profile high cut,
+  whatever its value. ERROR only if the overvoltage is read on
+  `CONFIG_BMU_OVERVOLTAGE_CONFIRM_CYCLES` (5, about 1 s) consecutive cycles, or
+  above 30,000 mV on an immediate re-read. A suspect reading (above 35 V or a
+  jump of more than 30 %) cuts at once but latches only after three in a row.
+- The overvoltage cause and the high return requirement are set if an immediate
+  re-read is still above the high return threshold: a parasite reading leaves
+  neither.
 - LOCKED after `CONFIG_BMU_NB_SWITCH_MAX` cuts; the counter is cleared after
   `CONFIG_BMU_SWITCH_COUNT_RESET_S` of stable connection.
 - Fleet overload keeps everything open until acknowledged on the screen. The
@@ -71,10 +74,10 @@ and NimBLE have their own tasks. The task watchdog (15 s) panics and reboots.
 - One chemistry per fleet, chosen at build time (`menuconfig`, "Chimie du
   parc"). The voltage thresholds follow the profile and cannot be edited:
 
-  | Profile | High cut | Low cut | Return after undervoltage |
-  |---------|----------|---------|---------------------------|
-  | Li-ion 7S (default) | 29,400 mV | 24,000 mV | 25,200 mV |
-  | LiFePO4 8S | 29,200 mV | 24,000 mV | 25,600 mV |
+  | Profile | High cut | Low cut | Return after undervoltage | Return after overvoltage |
+  |---------|----------|---------|---------------------------|--------------------------|
+  | Li-ion 7S (default) | 29,400 mV | 24,000 mV | 25,200 mV | 28,900 mV |
+  | LiFePO4 8S | 29,200 mV | 24,000 mV | 25,600 mV | 28,000 mV |
 
 - A channel the protection cut for undervoltage (confirmed by an immediate
   re-read; a single low reading cuts without this) reconnects **automatically**
@@ -85,6 +88,12 @@ and NimBLE have their own tasks. The task watchdog (15 s) panics and reboots.
   requirement is not persisted: after a reboot, a sensor change or a topology
   change, a channel above the low cut closes normally. Reconnections still
   count towards LOCKED.
+- A channel cut for overvoltage reconnects automatically only below the high
+  return threshold. Same mechanics as the low one: cleared by a confirmed
+  closing, not required at boot, lifted by a manual ON; "mise en charge du
+  parc" does not lift it.
+- A channel "mise en charge" freed but did not close before the command expires
+  gets its return requirement back.
 - "Mise en charge du parc" (screen, or BLE 0x0031 action 4): lifts the return
   requirement of every channel between the low cut and the return threshold,
   and the same cycle closes the largest compatible group. Latches, operator OFF,
@@ -94,19 +103,27 @@ and NimBLE have their own tasks. The task watchdog (15 s) panics and reboots.
   snapshot (not persisted).
 - Forced or stuck channel: opening commanded and confirmed, yet more than
   `CONFIG_BMU_STRAY_CURRENT_MA` (500 mA) for `CONFIG_BMU_STRAY_CONFIRM_CYCLES`
-  (5) cycles, released below `CONFIG_BMU_STRAY_RELEASE_MA` (250 mA). Alert
-  (screen banner and channel detail, log, bit 2 of the flags of BLE 0x003B,
-  present when `CONFIG_BMU_BLE_SOH_ENABLED`), and while any channel is in this
-  state:
+  (5) cycles. Alert (screen banner and channel detail, log, BLE), **latched**:
+  low current or a missing measurement never lifts it. It ends on the screen
+  only ("Marche forcee terminee", refused while a channel concerned is not
+  measured or has not stayed below `CONFIG_BMU_STRAY_RELEASE_MA` (250 mA) for 5
+  cycles; a board declared removed is not waited for), or at reboot. While it
+  holds:
   - nothing closes automatically (reconnection, group closing, R_int reclosing;
     R_int measurements are refused). A manual ON and "mise en charge du parc"
     are still accepted, under the usual conditions;
   - fleet overload is judged on the commanded closed channels only; the stray
-    channel adds neither current nor capacity;
+    channel adds neither current nor capacity while it is commanded open;
   - no commanded channel is cut because of it.
   A channel commanded open for more than 500 ms never latches ERROR on its
   current (its voltage is still judged). The stray voltage is the bus reference
-  only when no commanded channel is closed.
+  only when no commanded channel is closed; if it cannot be measured then, the
+  bus is unknown and no channel closes, even manually.
+- Blind window: one reading above the detection threshold on an open channel
+  already holds automatic closings. With no commanded channel closed, nothing
+  closes automatically until every present open channel has been measured below
+  250 mA on 5 consecutive cycles since it was opened (500 ms of register settling
+  first): about 1.5 s after an opening, nothing added at boot.
 - There is no balancer. R_int is measured on demand only (screen or BLE).
 - Screen, BLE and R_int never drive a MOSFET: they go through
   `bmu_protection_request()`.
@@ -149,6 +166,11 @@ application: `test/frames/ble_frames_v1.json`.
   chip Bluetooth MAC (`bmu_ble_compose_name`, taken at boot).
 - Notifications go through `ble_gatts_chr_updated` (subscribers only); the
   command status is notified to the writing link.
+- 0x003E needs an authenticated link to read, and is notified by explicit sends
+  to authenticated subscribers only: never `ble_gatts_chr_updated` on it.
+- At every boot "Service Changed" is indicated to bonded devices.
+- CCCD writes that only set the "value changed" bit are not passed to the store
+  (except for Service Changed).
 - Park service 0x0004 (registered last, no handle moves): 0x003C summary,
   0x003D channels, 0x003E last refusal and pairing state. Published enum values
   are frozen in `bmu_types/include/bmu_ble_wire.h`.
@@ -211,7 +233,8 @@ application: `test/frames/ble_frames_v1.json`.
 - Channel detail: state, cause, and one action when relevant (Acquitter,
   Deverrouiller, Reintegrer), confirmed, with the refusal shown.
 - Config tab, "SECURITE" section: acknowledge fleet overload, unlock all, reset
-  latch store, confirm removed board, mise en charge du parc, pair a device,
+  latch store, confirm removed board, mise en charge du parc, marche forcee
+  terminee, pair a device,
   forget all devices.
 - Screen/channel rules: `bmu_display/include/bmu_ui_logic.h`. Labels have no
   accents (built-in LVGL font).
@@ -225,10 +248,11 @@ application: `test/frames/ble_frames_v1.json`.
 - The hardware forced-on jumper (J3, `/MANUAL_SW`, closes the four channels of
   a board) bypasses the firmware. The firmware cannot read it nor open those
   channels; it only reports them, and only when current flows: below the
-  detection threshold a forced or stuck channel is invisible. **No alert does
+  detection threshold a forced or stuck channel is invisible (once raised, the
+  alert holds). **No alert does
   not prove the jumper is absent**: a channel the firmware commands closed
   cannot be told apart from a forced one, and a forced channel carrying little
-  current is not seen. The alert also drops if its sensor stops answering.
+  current is not seen.
 - A channel waiting for its return threshold stays open until its pack voltage
   rises by itself, the pack is charged, or an operator switches it ON.
 

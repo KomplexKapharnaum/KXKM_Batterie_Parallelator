@@ -408,7 +408,16 @@ static bmu_tca9535_handle_t tca[1];
 static bmu_protection_ctx_t prot;
 
 /* Au démarrage, le délai de reconnexion est armé sur toutes les voies. */
-static void wait_boot_delay(void) { fake_us += (BMU_RECONNECT_DELAY_MS + 1000) * 1000LL; }
+/* Le banc saute le temps sans dérouler les cycles que la tâche réelle aurait
+ * faits : les voies ouvertes y auraient été observées. Une mesure sous courant
+ * l'annule dès le cycle suivant. test_e_normal_boot_is_not_delayed et les cas
+ * « fenêtre aveugle » déroulent ces cycles pour de vrai. */
+static void observed(void) { memset(prot.quiet_count, UINT8_MAX, sizeof(prot.quiet_count)); }
+static void wait_boot_delay(void)
+{
+    fake_us += (BMU_RECONNECT_DELAY_MS + 1000) * 1000LL;
+    observed();
+}
 
 static void boot(void)
 {
@@ -719,13 +728,23 @@ static void expect_cut_on_third(double volts, bmu_battery_state_t state)
     TEST_ASSERT_FLOAT_WITHIN(10.0f, (float)volts * 1000.0f, bmu_protection_get_voltage(&prot, 0));
 }
 void test_persistent_drop_cuts(void)       { expect_cut_on_third(15.0, BMU_STATE_DISCONNECTED); }
-void test_persistent_above_35v_cuts(void)  { expect_cut_on_third(36.0, BMU_STATE_ERROR); }
+/* Au-dessus de la coupure haute : coupée dès la première lecture, ERROR après
+ * la confirmation. */
+void test_persistent_above_35v_cuts(void)
+{
+    TEST_ASSERT_EQUAL(BMU_STATE_DISCONNECTED, connected_then_read(36.0, 0.0));
+    TEST_ASSERT_FALSE(mosfet_on(0));
+    TEST_ASSERT_FALSE(prot.error_latched[0]);
+    cycle();
+    TEST_ASSERT_EQUAL(BMU_STATE_ERROR, cycle());
+    TEST_ASSERT_FLOAT_WITHIN(10.0f, 36000.0f, bmu_protection_get_voltage(&prot, 0));
+}
 
 void test_isolated_glitches_do_not_cut(void)
 {
     connect_then(0.0);
     for (int k = 0; k < 6; k++) {
-        chip[0].bus_v = (k & 1) ? 36.0 : 14.4;
+        chip[0].bus_v = 14.4; /* au-dessus de la coupure haute : voir les cas 36 V */
         cycle();
         cycle();
         chip[0].bus_v = 27.0;
@@ -813,7 +832,9 @@ static void run_cycles(int n)
 {
     for (int k = 0; k < n; k++) bmu_protection_run_cycle(&prot);
 }
-static void later(void) { fake_us += (BMU_RECONNECT_DELAY_MS + 1000) * 1000LL; }
+static void later(void) { wait_boot_delay(); }
+/* Voies ouvertes : plus de courant (sinon c'est une marche forcée). */
+static void no_current(void) { for (int i = 0; i < NB_CHIP; i++) chip[i].current_a = 0.0; }
 static void scans(int n) { for (int k = 0; k < n; k++) bmu_hotplug_scan_once(); }
 
 static void expect_on_mask(unsigned mask)

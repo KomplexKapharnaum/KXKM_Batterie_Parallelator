@@ -664,6 +664,19 @@ void test_short_slot_still_carries_the_suffix(void)
     TEST_ASSERT_EQUAL_STRING("K-D4E2", a);
 }
 
+/* ── Marque « valeur changée » d'un abonnement ─────────────────────── */
+void test_change_mark_alone_is_not_stored(void)
+{
+    TEST_ASSERT_TRUE(ble_cccd_write_is_change_mark(true, 1, false, 1, true, false));
+}
+void test_other_cccd_writes_are_stored(void)
+{
+    TEST_ASSERT_FALSE(ble_cccd_write_is_change_mark(false, 0, false, 1, true, false)); /* nouvelle */
+    TEST_ASSERT_FALSE(ble_cccd_write_is_change_mark(true, 1, false, 2, true, false));  /* drapeaux */
+    TEST_ASSERT_FALSE(ble_cccd_write_is_change_mark(true, 1, true, 1, false, false));  /* effacée */
+    TEST_ASSERT_FALSE(ble_cccd_write_is_change_mark(true, 2, false, 2, true, true));   /* Service Changed */
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -716,5 +729,7 @@ int main(void)
     RUN_TEST(test_long_name_is_cut_and_keeps_the_suffix);
     RUN_TEST(test_cut_name_has_no_doubled_dash);
     RUN_TEST(test_short_slot_still_carries_the_suffix);
+    RUN_TEST(test_change_mark_alone_is_not_stored);
+    RUN_TEST(test_other_cccd_writes_are_stored);
     return UNITY_END();
 }

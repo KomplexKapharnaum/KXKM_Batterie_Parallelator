@@ -1558,7 +1558,9 @@ static void two_unconfirmed_overloads(long long gap_ms)
     setUp();
     boot_all_closed();
     unconfirmed_overload();
+    no_current();
     fake_us += gap_ms * 1000LL;
+    observed();
     ticks(2);
     for (int i = 0; i < NB_BAT; i++) TEST_ASSERT_TRUE(mosfet_on(i));
     unconfirmed_overload();
@@ -1576,6 +1578,7 @@ void test_s_reclosure_after_an_overload_is_not_counted(void)
 {
     boot_all_closed();
     unconfirmed_overload();
+    no_current();
     later();
     ticks(2);
     for (int i = 0; i < NB_BAT; i++) {
@@ -1696,6 +1699,7 @@ static void one_channel_drops(void)
     TEST_ASSERT_FALSE(mosfet_on(0));
     TEST_ASSERT_FALSE(mosfet_on(1));
     chip[0].bus_v = 27.0;
+    no_current();
 }
 
 void test_t_end_of_discharge_opens_without_latching(void)
@@ -1710,6 +1714,7 @@ void test_t_end_of_discharge_opens_without_latching(void)
     later();
     ticks(2);
     TEST_ASSERT_TRUE(mosfet_on(0) && mosfet_on(1));
+    chip[0].current_a = chip[1].current_a = 6.0;
     /* la voie coupée par sa règle compte sa refermeture, l'autre non */
     TEST_ASSERT_EQUAL(2, prot.nb_switch[0]);
     TEST_ASSERT_EQUAL(1, prot.nb_switch[1]);
@@ -1721,6 +1726,7 @@ void test_t_ack_forgets_the_previous_suspicion(void)
 {
     boot_all_closed();
     unconfirmed_overload();
+    no_current();
     later();
     ticks(2);
     for (int i = 0; i < NB_BAT; i++) chip[i].current_a = LIMIT_A + 0.5;
@@ -1936,6 +1942,7 @@ static void other_channel_drops_during_rint(TickType_t t)
     fake_us += (int64_t)t * 10000;
     const int64_t since = fake_us - rint_start_us;
     chip[1].bus_v = (since > 5000000 && since < 5300000) ? 23.0 : 27.0;
+    for (int i = 0; i < 2; i++) if (!mosfet_on(i)) chip[i].current_a = 0.0;
     tick();
     chip[0].bus_v = mosfet_on(0) ? 27.0 : 27.1;
 }

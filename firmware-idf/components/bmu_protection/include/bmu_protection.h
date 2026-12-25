@@ -93,13 +93,21 @@ typedef struct {
     bool                  return_required[BMU_MAX_BATTERIES]; /**< Coupée pour sous-tension : reconnexion
                                                                    automatique au seuil de retour */
     uint32_t              pending_was_return; /**< Exigence à reposer si le ON différé échoue */
-    bool                  stray_current[BMU_MAX_BATTERIES];   /**< Passante hors commande */
+    uint32_t              pending_was_ov;     /**< Idem, retour haut */
+    bool                  ov_return_required[BMU_MAX_BATTERIES]; /**< Coupée pour surtension :
+                                              reconnexion automatique sous le seuil de retour haut */
+    bool                  stray_current[BMU_MAX_BATTERIES];   /**< Passante hors commande :
+                                              tenue jusqu'à la confirmation à l'écran (RAM) */
     uint8_t               stray_count[BMU_MAX_BATTERIES];
+    uint8_t               quiet_count[BMU_MAX_BATTERIES];     /**< Mesures de suite sous le seuil
+                                              de retour, depuis la dernière ouverture */
     int64_t               open_since_ms[BMU_MAX_BATTERIES];   /**< Ouverture confirmée */
     bmu_cut_cause_t       error_cause[BMU_MAX_BATTERIES];     /**< Motif du verrou ERROR (RAM) */
     uint8_t               ov_count[BMU_MAX_BATTERIES];        /**< Cycles en surtension de suite */
     int64_t               ov_since_ms[BMU_MAX_BATTERIES];     /**< Premier de ces cycles */
     uint32_t              uv_check_mask;  /**< Sous-tensions à confirmer par relecture */
+    uint32_t              ov_check_mask;  /**< Surtensions à confirmer par relecture */
+    uint32_t              charge_lifted;  /**< Exigence de retour levée par une mise en charge */
     uint32_t              explicit_mask;  /**< ON opérateur différés (parmi pending_mask) */
     uint32_t              charge_mask;    /**< Voies d'une mise en charge du parc à fermer */
     int64_t               charge_ms;      /**< Date de cette commande */
@@ -242,6 +250,11 @@ esp_err_t bmu_protection_reset_store(bmu_protection_ctx_t *ctx);
 /** Acquittement de la surcharge parc, à l'écran seulement. */
 esp_err_t bmu_protection_ack_overload(bmu_protection_ctx_t *ctx);
 bool bmu_protection_fleet_overload(const bmu_protection_ctx_t *ctx);
+
+/** « Marche forcée terminée », à l'écran seulement : lève les alertes « voie
+ *  passante hors commande ». ESP_ERR_INVALID_STATE : aucune alerte, ou une voie
+ *  concernée non mesurée ou encore sous courant. */
+esp_err_t bmu_protection_end_forced(bmu_protection_ctx_t *ctx);
 
 /** Mise en charge du parc : lève l'exigence du seuil de retour des voies
  *  coupées pour sous-tension et revenues au-dessus de la coupure basse ; la

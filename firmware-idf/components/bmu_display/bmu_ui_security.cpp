@@ -57,6 +57,7 @@ void bmu_ui_read_channel(bmu_protection_ctx_t *prot, int idx, ui_channel_t *out)
     out->v_in_range = v_mv >= BMU_MIN_VOLTAGE_MV && v_mv <= BMU_MAX_VOLTAGE_MV;
     out->i_in_range = fabsf(i_a) * 1000.0f <= BMU_MAX_CURRENT_MA;
     out->waiting_return = prot->return_required[idx] && v_mv < BMU_RETURN_VOLTAGE_MV;
+    out->waiting_overvoltage = prot->ov_return_required[idx] && v_mv >= BMU_OV_RETURN_VOLTAGE_MV;
     out->last_cut = prot->cut_cause[idx];
     out->error_cause = prot->error_cause[idx];
     out->stray = prot->stray_current[idx];
@@ -225,6 +226,7 @@ enum sec_action {
     SEC_PAIRING,
     SEC_FORGET,
     SEC_CHARGE_FLEET,
+    SEC_END_FORCED,
 };
 
 static void do_ack_overload(int)
@@ -245,6 +247,11 @@ static void do_reset_store(int)
 static void do_charge_fleet(int)
 {
     bmu_ui_request(s_ctx->prot, CMD_CHARGE_FLEET, 0, true, "Mise en charge");
+}
+
+static void do_end_forced(int)
+{
+    bmu_ui_request(s_ctx->prot, CMD_END_FORCED, 0, false, "Marche forcee");
 }
 
 static void do_board_removed(int idx)
@@ -294,6 +301,15 @@ static void sec_button_cb(lv_event_t *e)
     case SEC_UNLOCK_ALL:
         bmu_ui_confirm("Levee des verrous", "Deverrouiller toutes les voies LOCKED ?",
                        do_unlock_all, 0);
+        break;
+    case SEC_END_FORCED:
+        if (fleet.stray_channels == 0) {
+            bmu_ui_message("Marche forcee", "Aucune voie passante a confirmer");
+            return;
+        }
+        bmu_ui_confirm("Marche forcee",
+                       "Le cavalier de marche forcee\nest-il retire ?",
+                       do_end_forced, 0);
         break;
     case SEC_CHARGE_FLEET:
         bmu_ui_confirm("Mise en charge",
@@ -358,6 +374,7 @@ void bmu_ui_security_create(lv_obj_t *parent, bmu_ui_ctx_t *ctx)
     add_button(parent, "Reinitialiser les verrous", SEC_RESET_STORE);
     add_button(parent, "Confirmer carte retiree", SEC_BOARD_REMOVED);
     add_button(parent, "Mise en charge du parc", SEC_CHARGE_FLEET);
+    add_button(parent, "Marche forcee terminee", SEC_END_FORCED);
 #if CONFIG_BMU_BLE_ENABLED
     add_button(parent, LV_SYMBOL_BLUETOOTH " Appairer un appareil", SEC_PAIRING);
     add_button(parent, "Oublier tous les appareils", SEC_FORGET);
