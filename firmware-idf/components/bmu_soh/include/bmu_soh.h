@@ -11,7 +11,7 @@ extern "C" {
 
 /**
  * @brief Initialize TFLite Micro interpreter for SOH prediction.
- * Call once after bmu_battery_manager_start().
+ * Call once after bmu_battery_manager_init().
  */
 esp_err_t bmu_soh_init(void);
 
@@ -32,11 +32,19 @@ float bmu_soh_predict(bmu_battery_manager_t *mgr,
 
 /**
  * @brief Run SOH inference for all batteries, store in internal cache.
- * Called periodically (e.g. every 10s) from main loop or timer.
+ * Yields between channels. Called by the SOH task.
  */
 void bmu_soh_update_all(bmu_battery_manager_t *mgr,
                         bmu_protection_ctx_t *prot,
                         int nb_ina);
+
+/**
+ * @brief Start the low-priority task that calls update_all every
+ *        CONFIG_BMU_SOH_UPDATE_INTERVAL_S. Call after bmu_soh_init().
+ *        mgr and prot must stay valid for the life of the firmware.
+ */
+esp_err_t bmu_soh_start_task(bmu_battery_manager_t *mgr,
+                             bmu_protection_ctx_t *prot);
 
 /**
  * @brief Get cached SOH value for a battery (from last update_all).

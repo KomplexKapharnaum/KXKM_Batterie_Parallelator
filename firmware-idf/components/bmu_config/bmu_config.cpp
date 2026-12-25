@@ -21,30 +21,20 @@ static const char *TAG = "CFG";
 /* ── NVS namespace et cles ─────────────────────────────────────────── */
 #define NVS_NS          "bmu"
 #define NVS_KEY_NAME    "dev_name"
-#define NVS_KEY_SSID    "wifi_ssid"
-#define NVS_KEY_PASS    "wifi_pass"
 #define NVS_KEY_VMIN    "v_min"
 #define NVS_KEY_VMAX    "v_max"
 #define NVS_KEY_IMAX    "i_max"
 #define NVS_KEY_VDIFF   "v_diff"
-#define NVS_KEY_MQTT    "mqtt_uri"
-#define NVS_KEY_VRM_ID     "vrm_id"
-#define NVS_KEY_VRM_EN     "vrm_en"
 #define NVS_KEY_VIC_KEY    "vrm_ble_key"
 #define NVS_KEY_VIC_EN     "vrm_ble_en"
 
 /* ── Cache statique ────────────────────────────────────────────────── */
 static char     s_device_name[BMU_CONFIG_NAME_MAX];
-static char     s_wifi_ssid[BMU_CONFIG_SSID_MAX];
-static char     s_wifi_pass[BMU_CONFIG_PASS_MAX];
-static char     s_mqtt_uri[BMU_CONFIG_URI_MAX];
 static uint16_t s_v_min;
 static uint16_t s_v_max;
 static uint16_t s_i_max;
 static uint16_t s_v_diff;
 static bool     s_loaded = false;
-static char     s_vrm_portal_id[BMU_CONFIG_VRM_ID_MAX];
-static bool     s_vrm_enabled = false;
 static char     s_victron_ble_key[BMU_CONFIG_BLE_KEY_MAX];
 static bool     s_victron_ble_enabled = false;
 
@@ -131,21 +121,12 @@ esp_err_t bmu_config_load(void)
      * source remplit le buffer → over-read ultérieur sur %s/strlen. */
     strncpy(s_device_name, CONFIG_BMU_DEVICE_NAME, sizeof(s_device_name) - 1);
     s_device_name[sizeof(s_device_name) - 1] = '\0';
-    strncpy(s_wifi_ssid,   CONFIG_BMU_WIFI_SSID,   sizeof(s_wifi_ssid) - 1);
-    s_wifi_ssid[sizeof(s_wifi_ssid) - 1] = '\0';
-    strncpy(s_wifi_pass,   CONFIG_BMU_WIFI_PASSWORD, sizeof(s_wifi_pass) - 1);
-    s_wifi_pass[sizeof(s_wifi_pass) - 1] = '\0';
-    strncpy(s_mqtt_uri,    CONFIG_BMU_MQTT_BROKER_URI, sizeof(s_mqtt_uri) - 1);
-    s_mqtt_uri[sizeof(s_mqtt_uri) - 1] = '\0';
     s_v_min  = (uint16_t)CONFIG_BMU_MIN_VOLTAGE_MV;
     s_v_max  = (uint16_t)CONFIG_BMU_MAX_VOLTAGE_MV;
     s_i_max  = (uint16_t)CONFIG_BMU_MAX_CURRENT_MA;
     s_v_diff = (uint16_t)CONFIG_BMU_VOLTAGE_DIFF_MV;
 
-    /* VRM + BLE Victron defaults */
-    strncpy(s_vrm_portal_id, CONFIG_BMU_VRM_PORTAL_ID, sizeof(s_vrm_portal_id) - 1);
-    s_vrm_portal_id[sizeof(s_vrm_portal_id) - 1] = '\0';
-    s_vrm_enabled = true;
+    /* BLE Victron defaults */
     strncpy(s_victron_ble_key, CONFIG_BMU_VICTRON_BLE_KEY, sizeof(s_victron_ble_key) - 1);
     s_victron_ble_key[sizeof(s_victron_ble_key) - 1] = '\0';
     s_victron_ble_enabled = true;
@@ -155,16 +136,11 @@ esp_err_t bmu_config_load(void)
     esp_err_t ret = nvs_open(NVS_NS, NVS_READONLY, &h);
     if (ret == ESP_OK) {
         load_str(h, NVS_KEY_NAME, s_device_name, sizeof(s_device_name), CONFIG_BMU_DEVICE_NAME);
-        load_str(h, NVS_KEY_SSID, s_wifi_ssid,   sizeof(s_wifi_ssid),   CONFIG_BMU_WIFI_SSID);
-        load_str(h, NVS_KEY_PASS, s_wifi_pass,    sizeof(s_wifi_pass),   CONFIG_BMU_WIFI_PASSWORD);
-        load_str(h, NVS_KEY_MQTT, s_mqtt_uri,     sizeof(s_mqtt_uri),    CONFIG_BMU_MQTT_BROKER_URI);
         s_v_min  = load_u16(h, NVS_KEY_VMIN,  (uint16_t)CONFIG_BMU_MIN_VOLTAGE_MV);
         s_v_max  = load_u16(h, NVS_KEY_VMAX,  (uint16_t)CONFIG_BMU_MAX_VOLTAGE_MV);
         s_i_max  = load_u16(h, NVS_KEY_IMAX,  (uint16_t)CONFIG_BMU_MAX_CURRENT_MA);
         s_v_diff = load_u16(h, NVS_KEY_VDIFF, (uint16_t)CONFIG_BMU_VOLTAGE_DIFF_MV);
-        load_str(h, NVS_KEY_VRM_ID, s_vrm_portal_id, sizeof(s_vrm_portal_id), CONFIG_BMU_VRM_PORTAL_ID);
         load_str(h, NVS_KEY_VIC_KEY, s_victron_ble_key, sizeof(s_victron_ble_key), CONFIG_BMU_VICTRON_BLE_KEY);
-        s_vrm_enabled = load_u16(h, NVS_KEY_VRM_EN, 1) != 0;
         s_victron_ble_enabled = load_u16(h, NVS_KEY_VIC_EN, 1) != 0;
         nvs_close(h);
     } else if (ret == ESP_ERR_NVS_NOT_FOUND) {
@@ -187,8 +163,6 @@ void bmu_config_log(void)
         ESP_LOGI(TAG, "Config: V_min=%umV V_max=%umV I_max=%umA V_diff=%umV",
                  (unsigned)s_v_min, (unsigned)s_v_max,
                  (unsigned)s_i_max, (unsigned)s_v_diff);
-        ESP_LOGI(TAG, "Config: WiFi SSID='%s' MQTT='%s'",
-                 s_wifi_ssid, s_mqtt_uri);
     } else {
         /* Fallback pre-load : affiche les defauts Kconfig */
         ESP_LOGI(TAG, "Config (Kconfig): V_min=%dmV V_max=%dmV I_max=%dmA",
@@ -205,10 +179,7 @@ void bmu_config_log(void)
 esp_err_t bmu_config_set_device_name(const char *name)
 {
     if (name == nullptr || name[0] == '\0') return ESP_ERR_INVALID_ARG;
-    /* Le device name est inséré dans les topics MQTT (bmu/<name>/...) et les
-     * tags InfluxDB line-protocol. N'autoriser que [A-Za-z0-9_-] pour éviter
-     * l'injection (espace/virgule/= cassent le line-protocol ; / # + cassent
-     * la hiérarchie/wildcards MQTT). Audit MEDIUM injection. */
+    /* N'autoriser que [A-Za-z0-9_-] (audit MEDIUM injection). */
     for (const char *p = name; *p; ++p) {
         bool ok = (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
                   (*p >= '0' && *p <= '9') || *p == '_' || *p == '-';
@@ -229,38 +200,6 @@ esp_err_t bmu_config_set_device_name(const char *name)
 const char *bmu_config_get_device_name(void)
 {
     return s_device_name;
-}
-
-/* ── API publique : WiFi ───────────────────────────────────────────── */
-
-esp_err_t bmu_config_set_wifi(const char *ssid, const char *password)
-{
-    if (ssid == nullptr) return ESP_ERR_INVALID_ARG;
-    const char *pass = (password != nullptr) ? password : "";
-
-    esp_err_t ret = save_str(NVS_KEY_SSID, ssid);
-    if (ret != ESP_OK) return ret;
-
-    ret = save_str(NVS_KEY_PASS, pass);
-    if (ret != ESP_OK) return ret;
-
-    strncpy(s_wifi_ssid, ssid, sizeof(s_wifi_ssid) - 1);
-    s_wifi_ssid[sizeof(s_wifi_ssid) - 1] = '\0';
-    strncpy(s_wifi_pass, pass, sizeof(s_wifi_pass) - 1);
-    s_wifi_pass[sizeof(s_wifi_pass) - 1] = '\0';
-
-    ESP_LOGI(TAG, "WiFi → SSID='%s'", s_wifi_ssid);
-    return ESP_OK;
-}
-
-const char *bmu_config_get_wifi_ssid(void)
-{
-    return s_wifi_ssid;
-}
-
-const char *bmu_config_get_wifi_password(void)
-{
-    return s_wifi_pass;
 }
 
 /* ── API publique : thresholds ─────────────────────────────────────── */
@@ -304,49 +243,6 @@ void bmu_config_get_thresholds(uint16_t *min_mv, uint16_t *max_mv,
     if (max_ma)  *max_ma  = s_i_max;
     if (diff_mv) *diff_mv = s_v_diff;
 }
-
-/* ── API publique : MQTT ───────────────────────────────────────────── */
-
-esp_err_t bmu_config_set_mqtt_uri(const char *uri)
-{
-    if (uri == nullptr || uri[0] == '\0') return ESP_ERR_INVALID_ARG;
-    esp_err_t ret = save_str(NVS_KEY_MQTT, uri);
-    if (ret == ESP_OK) {
-        strncpy(s_mqtt_uri, uri, sizeof(s_mqtt_uri) - 1);
-        s_mqtt_uri[sizeof(s_mqtt_uri) - 1] = '\0';
-        ESP_LOGI(TAG, "MQTT URI → '%s'", s_mqtt_uri);
-    }
-    return ret;
-}
-
-const char *bmu_config_get_mqtt_uri(void)
-{
-    return s_mqtt_uri;
-}
-
-/* ── API: VRM ─────────────────────────────────────────────────────── */
-
-esp_err_t bmu_config_set_vrm_portal_id(const char *id)
-{
-    if (id == nullptr || id[0] == '\0') return ESP_ERR_INVALID_ARG;
-    esp_err_t ret = save_str(NVS_KEY_VRM_ID, id);
-    if (ret == ESP_OK) {
-        strncpy(s_vrm_portal_id, id, sizeof(s_vrm_portal_id) - 1);
-        s_vrm_portal_id[sizeof(s_vrm_portal_id) - 1] = '\0';
-    }
-    return ret;
-}
-
-const char *bmu_config_get_vrm_portal_id(void) { return s_vrm_portal_id; }
-
-esp_err_t bmu_config_set_vrm_enabled(bool enabled)
-{
-    esp_err_t ret = save_u16(NVS_KEY_VRM_EN, enabled ? 1 : 0);
-    if (ret == ESP_OK) s_vrm_enabled = enabled;
-    return ret;
-}
-
-bool bmu_config_get_vrm_enabled(void) { return s_vrm_enabled; }
 
 /* ── API: BLE Victron ─────────────────────────────────────────────── */
 

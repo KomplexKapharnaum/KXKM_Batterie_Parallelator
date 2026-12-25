@@ -12,11 +12,8 @@
 #include "bmu_ble_internal.h"
 #include "bmu_protection.h"
 #include "bmu_config.h"
-#include "bmu_storage.h"
-#include "bmu_wifi.h"
 
 #include "esp_log.h"
-#include "esp_timer.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "host/ble_hs.h"
@@ -62,9 +59,7 @@ static ble_uuid128_t s_bat_label_chr_uuid = BMU_BLE_UUID128_DECLARE(0x36, 0x00);
 static ble_uuid128_t s_mqtt_cfg_chr_uuid  = BMU_BLE_UUID128_DECLARE(0x37, 0x00);
 static ble_uuid128_t s_dev_name_chr_uuid  = BMU_BLE_UUID128_DECLARE(0x38, 0x00);
 
-static uint16_t s_wifi_sts_val_handle = 0;
 static uint16_t s_bat_label_val_handle = 0;
-static esp_timer_handle_t s_wifi_notify_timer = NULL;
 
 enum ctrl_chr_id {
     CTRL_CHR_SWITCH = 0,
@@ -118,21 +113,16 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         return 0;
     }
 
-    /* MQTT Config — READ returns URI + username (no password) */
+    /* MQTT et WiFi retirés du firmware : les caractéristiques restent dans la
+     * table (handles inchangés), lecture neutre de même longueur. */
     if (chr_id == CTRL_CHR_MQTT_CONFIG && ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
-        uint8_t payload[48] = {};  /* 32 URI + 16 username */
-        const char *uri = bmu_config_get_mqtt_uri();
-        if (uri) {
-            size_t ul = strlen(uri);
-            if (ul > 32) ul = 32;
-            memcpy(payload, uri, ul);
-        }
-        nvs_handle_t nvs;
-        if (nvs_open("bmu", NVS_READONLY, &nvs) == ESP_OK) {
-            size_t ulen = 16;
-            nvs_get_str(nvs, "mqtt_user", (char *)(payload + 32), &ulen);
-            nvs_close(nvs);
-        }
+        const uint8_t payload[48] = {};  /* 32 URI + 16 username */
+        int rc = os_mbuf_append(ctxt->om, payload, sizeof(payload));
+        return (rc == 0) ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    if (chr_id == CTRL_CHR_WIFI_STATUS && ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        /* ssid(32) + ip(16) + rssi(1) + connected(1) */
+        const uint8_t payload[50] = {};
         int rc = os_mbuf_append(ctxt->om, payload, sizeof(payload));
         return (rc == 0) ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
@@ -278,61 +268,10 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         return 0;
     }
 
-    case CTRL_CHR_WIFI_CONFIG: {
-        if (read_write_payload(ctxt, buf, sizeof(buf), &len) != 0 || len < 2) {
-            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-        }
-        /* SSID max 32 bytes + password max 64 bytes dans un buffer plus grand */
-        uint8_t big_buf[96] = {};
-        uint16_t big_len = 0;
-        ble_hs_mbuf_to_flat(ctxt->om, big_buf, sizeof(big_buf), &big_len);
-
-        char ssid[33] = {};
-        char pass[65] = {};
-        memcpy(ssid, big_buf, big_len > 32 ? 32 : big_len);
-        if (big_len > 32) memcpy(pass, big_buf + 32, big_len - 32 > 64 ? 64 : big_len - 32);
-
-        ESP_LOGI(TAG, "WiFi config via BLE: SSID='%s'", ssid);
-
-        nvs_handle_t nvs;
-        if (nvs_open("bmu", NVS_READWRITE, &nvs) == ESP_OK) {
-            nvs_set_str(nvs, "wifi_ssid", ssid);
-            nvs_set_str(nvs, "wifi_pass", pass);
-            nvs_commit(nvs);
-            nvs_close(nvs);
-        }
-
-        s_last_status.last_cmd = 3;
-        s_last_status.battery_idx = 0xFF;
-        s_last_status.result = 0;
-        notify_status();
-        return 0;
-    }
-
-    case CTRL_CHR_WIFI_STATUS: {
-        if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) return BLE_ATT_ERR_UNLIKELY;
-
-        /* Pack: ssid(32) + ip(16) + rssi(1) + connected(1) = 50 bytes */
-        uint8_t payload[50] = {};
-        bool connected = bmu_wifi_is_connected();
-        if (connected) {
-            /* Read SSID from NVS */
-            nvs_handle_t nvs;
-            if (nvs_open("bmu", NVS_READONLY, &nvs) == ESP_OK) {
-                size_t ssid_len = 32;
-                nvs_get_str(nvs, "wifi_ssid", (char *)payload, &ssid_len);
-                nvs_close(nvs);
-            }
-            bmu_wifi_get_ip((char *)(payload + 32), 16);
-            int8_t rssi = 0;
-            bmu_wifi_get_rssi(&rssi);
-            payload[48] = (uint8_t)rssi;
-        }
-        payload[49] = connected ? 1 : 0;
-
-        int rc = os_mbuf_append(ctxt->om, payload, sizeof(payload));
-        return (rc == 0) ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
-    }
+    case CTRL_CHR_WIFI_CONFIG:
+    case CTRL_CHR_MQTT_CONFIG:
+        /* Plus rien n'est stocké. */
+        return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
 
     case CTRL_CHR_BAT_LABEL: { /* BAT_LABEL — set battery label */
         uint8_t label_buf[10];
@@ -358,35 +297,6 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         bmu_config_save_battery_labels();
         ESP_LOGI(TAG, "BLE BAT_LABEL[%d] = '%s'", idx, label);
         s_last_status = {4, idx, 0};
-        notify_status();
-        return 0;
-    }
-
-    case CTRL_CHR_MQTT_CONFIG: { /* MQTT Config — 82 bytes: URI(32) + user(16) + pass(34) */
-        uint8_t mqtt_buf[82] = {};
-        uint16_t mqtt_len = 0;
-        ble_hs_mbuf_to_flat(ctxt->om, mqtt_buf, sizeof(mqtt_buf), &mqtt_len);
-        if (mqtt_len < 32) {
-            ESP_LOGW(TAG, "MQTT config: payload trop court (%d)", mqtt_len);
-            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-        }
-
-        char uri[33] = {};
-        char username[17] = {};
-        char password[35] = {};
-        memcpy(uri, mqtt_buf, 32);
-        if (mqtt_len > 32) memcpy(username, mqtt_buf + 32, mqtt_len > 48 ? 16 : mqtt_len - 32);
-        if (mqtt_len > 48) memcpy(password, mqtt_buf + 48, mqtt_len > 82 ? 34 : mqtt_len - 48);
-
-        bmu_config_set_mqtt_uri(uri);
-        bmu_nvs_set_str("mqtt_user", username);
-        bmu_nvs_set_str("mqtt_pass", password);
-
-        ESP_LOGI(TAG, "MQTT config via BLE: URI='%s' user='%s'", uri, username);
-
-        s_last_status.last_cmd = 5;
-        s_last_status.battery_idx = 0xFF;
-        s_last_status.result = 0;
         notify_status();
         return 0;
     }
@@ -471,7 +381,7 @@ static struct ble_gatt_chr_def s_ctrl_chr_defs[] = {
         .val_handle = nullptr,
         .cpfd = nullptr,
     },
-    /* WiFi Status — read + notify */
+    /* WiFi Status — read + notify (valeur neutre, jamais notifiée) */
     {
         .uuid       = &s_wifi_sts_chr_uuid.u,
         .access_cb  = control_chr_access_cb,
@@ -479,7 +389,7 @@ static struct ble_gatt_chr_def s_ctrl_chr_defs[] = {
         .descriptors = nullptr,
         .flags      = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
         .min_key_size = 16,
-        .val_handle = &s_wifi_sts_val_handle,
+        .val_handle = nullptr,
         .cpfd = nullptr,
     },
     /* Battery Label — read + write encrypted */
@@ -517,42 +427,6 @@ static struct ble_gatt_chr_def s_ctrl_chr_defs[] = {
     },
     {}, /* Terminateur */
 };
-
-/* ── WiFi status notify timer ─────────────────────────────────────── */
-static void wifi_notify_cb(void *arg)
-{
-    (void)arg;
-    if (s_wifi_sts_val_handle != 0) {
-        ble_gatts_chr_updated(s_wifi_sts_val_handle);
-    }
-}
-
-void bmu_ble_wifi_notify_start(void)
-{
-    if (s_wifi_notify_timer != NULL) return;
-    const esp_timer_create_args_t args = {
-        .callback = wifi_notify_cb,
-        .arg = NULL,
-        .dispatch_method = ESP_TIMER_TASK,
-        .name = "ble_wifi_ntf",
-        .skip_unhandled_events = true,
-    };
-    if (esp_timer_create(&args, &s_wifi_notify_timer) == ESP_OK) {
-        esp_timer_start_periodic(s_wifi_notify_timer, 10000000ULL); /* 10s */
-    } else {
-        ESP_LOGE(TAG, "esp_timer_create (wifi notify) échec");
-        s_wifi_notify_timer = NULL;
-    }
-}
-
-void bmu_ble_wifi_notify_stop(void)
-{
-    if (s_wifi_notify_timer != NULL) {
-        esp_timer_stop(s_wifi_notify_timer);
-        esp_timer_delete(s_wifi_notify_timer);
-        s_wifi_notify_timer = NULL;
-    }
-}
 
 static struct ble_gatt_svc_def s_ctrl_svc[] = {
     {

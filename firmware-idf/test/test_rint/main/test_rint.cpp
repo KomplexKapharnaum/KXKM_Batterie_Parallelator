@@ -7,7 +7,6 @@
  * Couverture :
  *   - Guards : nombre min de batteries connectées, états erreur/lock, concurrent
  *   - Calcul R_ohmic et R_total à partir de V/I mesurés
- *   - Formatage InfluxDB line protocol
  *   - Formatage JSON
  */
 
@@ -119,48 +118,6 @@ static bmu_rint_result_t rint_compute(float v_load_mv,
     res.r_total_mohm = r_total;
     res.valid        = true;
     return res;
-}
-
-// -- Formatage InfluxDB line protocol -------------------------------------
-
-/**
- * Formate un résultat R_int en InfluxDB line protocol.
- *
- * Format :
- *   rint,battery=<idx>,trigger=<trig> r_ohmic_mohm=<v>,r_total_mohm=<v>,
- *     r_polar_mohm=<v>,v_load_mv=<v>,v_ocv_fast_mv=<v>,v_ocv_stable_mv=<v>,
- *     i_load_a=<v> <timestamp_ns>
- *
- * @param buf       Buffer de sortie
- * @param len       Taille du buffer
- * @param res       Résultat R_int à formater
- * @param bat_idx   Index de la batterie (tag)
- * @param trigger   Type de déclenchement (tag)
- * @param ts_ns     Timestamp en nanosecondes (pour InfluxDB)
- */
-static void rint_format_influx(char *buf, size_t len,
-                                const bmu_rint_result_t *res,
-                                int bat_idx,
-                                bmu_rint_trigger_t trigger,
-                                int64_t ts_ns)
-{
-    const char *trig_str = "opportunistic";
-    if (trigger == BMU_RINT_TRIGGER_PERIODIC)   trig_str = "periodic";
-    if (trigger == BMU_RINT_TRIGGER_ON_DEMAND)  trig_str = "on_demand";
-
-    float r_polar = res->r_total_mohm - res->r_ohmic_mohm;
-
-    snprintf(buf, len,
-        "rint,battery=%d,trigger=%s "
-        "r_ohmic_mohm=%.3f,r_total_mohm=%.3f,r_polar_mohm=%.3f,"
-        "v_load_mv=%.1f,v_ocv_fast_mv=%.1f,v_ocv_stable_mv=%.1f,"
-        "i_load_a=%.3f "
-        "%lld",
-        bat_idx, trig_str,
-        res->r_ohmic_mohm, res->r_total_mohm, r_polar,
-        res->v_load_mv, res->v_ocv_fast_mv, res->v_ocv_stable_mv,
-        res->i_load_a,
-        (long long)ts_ns);
 }
 
 // -- Formatage JSON -------------------------------------------------------
@@ -324,41 +281,6 @@ void test_compute_preserves_raw_values(void)
     TEST_ASSERT_EQUAL(9999999LL, res.timestamp_ms);
 }
 
-// == Tests : Formatage InfluxDB ==========================================
-
-void test_influx_format_periodic(void)
-{
-    bmu_rint_result_t res = rint_compute(26000.0f, 3.0f, 26045.0f, 26072.0f, 1000000LL);
-    TEST_ASSERT_TRUE(res.valid);
-
-    char buf[256];
-    rint_format_influx(buf, sizeof(buf), &res, 2, BMU_RINT_TRIGGER_PERIODIC, 1000000000000LL);
-
-    // Vérifie présence des tags et champs essentiels
-    TEST_ASSERT_NOT_NULL(strstr(buf, "rint,battery=2,trigger=periodic"));
-    TEST_ASSERT_NOT_NULL(strstr(buf, "r_ohmic_mohm="));
-    TEST_ASSERT_NOT_NULL(strstr(buf, "r_total_mohm="));
-    TEST_ASSERT_NOT_NULL(strstr(buf, "r_polar_mohm="));
-    TEST_ASSERT_NOT_NULL(strstr(buf, "v_load_mv="));
-    TEST_ASSERT_NOT_NULL(strstr(buf, "v_ocv_fast_mv="));
-    TEST_ASSERT_NOT_NULL(strstr(buf, "v_ocv_stable_mv="));
-    TEST_ASSERT_NOT_NULL(strstr(buf, "i_load_a="));
-    // Timestamp en fin de ligne
-    TEST_ASSERT_NOT_NULL(strstr(buf, "1000000000000"));
-}
-
-void test_influx_format_opportunistic(void)
-{
-    bmu_rint_result_t res = rint_compute(26000.0f, 3.0f, 26045.0f, 26072.0f, 2000000LL);
-    TEST_ASSERT_TRUE(res.valid);
-
-    char buf[256];
-    rint_format_influx(buf, sizeof(buf), &res, 5, BMU_RINT_TRIGGER_OPPORTUNISTIC, 2000000000000LL);
-
-    TEST_ASSERT_NOT_NULL(strstr(buf, "rint,battery=5,trigger=opportunistic"));
-    TEST_ASSERT_NOT_NULL(strstr(buf, "2000000000000"));
-}
-
 // == Tests : Formatage JSON ===============================================
 
 void test_json_format_valid(void)
@@ -431,10 +353,6 @@ int main(void)
     RUN_TEST(test_compute_high_current_small_dv);
     RUN_TEST(test_compute_boundary_current);
     RUN_TEST(test_compute_preserves_raw_values);
-
-    // Formatage InfluxDB
-    RUN_TEST(test_influx_format_periodic);
-    RUN_TEST(test_influx_format_opportunistic);
 
     // Formatage JSON
     RUN_TEST(test_json_format_valid);

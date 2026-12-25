@@ -1,8 +1,6 @@
 #include "bmu_ui.h"
 #include "bmu_protection.h"
 #include "bmu_battery_manager.h"
-#include "bmu_wifi.h"
-#include "bmu_mqtt.h"
 #include "bmu_climate.h"
 #include "bmu_ble.h"
 #include "bmu_config.h"
@@ -14,8 +12,6 @@ static const char *TAG = "UI_MAIN";
 /* Top bar */
 static lv_obj_t *s_device_name_label = NULL;
 static lv_obj_t *s_ble_dot  = NULL;
-static lv_obj_t *s_wifi_dot = NULL;
-static lv_obj_t *s_mqtt_dot = NULL;
 static lv_obj_t *s_vmoy_label    = NULL;
 static lv_obj_t *s_itot_label    = NULL;
 static lv_obj_t *s_ahin_label    = NULL;
@@ -99,22 +95,6 @@ void bmu_ui_main_create(lv_obj_t *parent, bmu_ui_ctx_t *ctx)
     lv_obj_set_style_bg_color(s_ble_dot, UI_COLOR_TEXT_DIM, 0);
     lv_obj_set_style_border_width(s_ble_dot, 0, 0);
     lv_obj_align(s_ble_dot, LV_ALIGN_TOP_RIGHT, -40, 4);
-
-    /* Dot WiFi */
-    s_wifi_dot = lv_obj_create(parent);
-    lv_obj_set_size(s_wifi_dot, 8, 8);
-    lv_obj_set_style_radius(s_wifi_dot, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_wifi_dot, UI_COLOR_TEXT_DIM, 0);
-    lv_obj_set_style_border_width(s_wifi_dot, 0, 0);
-    lv_obj_align(s_wifi_dot, LV_ALIGN_TOP_RIGHT, -24, 4);
-
-    /* Dot MQTT */
-    s_mqtt_dot = lv_obj_create(parent);
-    lv_obj_set_size(s_mqtt_dot, 8, 8);
-    lv_obj_set_style_radius(s_mqtt_dot, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_mqtt_dot, UI_COLOR_TEXT_DIM, 0);
-    lv_obj_set_style_border_width(s_mqtt_dot, 0, 0);
-    lv_obj_align(s_mqtt_dot, LV_ALIGN_TOP_RIGHT, -8, 4);
 
     /* ── Top bar ligne 2 : 4 tuiles stats en flex row ───────────────── */
 
@@ -389,6 +369,4 @@ void bmu_ui_main_update(bmu_ui_ctx_t *ctx)
 
     /* Dots connexion */
     lv_obj_set_style_bg_color(s_ble_dot,  bmu_ble_is_connected()  ? UI_COLOR_INFO : UI_COLOR_TEXT_DIM, 0);
-    lv_obj_set_style_bg_color(s_wifi_dot, bmu_wifi_is_connected()  ? UI_COLOR_OK   : UI_COLOR_TEXT_DIM, 0);
-    lv_obj_set_style_bg_color(s_mqtt_dot, bmu_mqtt_is_connected()  ? UI_COLOR_OK   : UI_COLOR_WARN,     0);
 }

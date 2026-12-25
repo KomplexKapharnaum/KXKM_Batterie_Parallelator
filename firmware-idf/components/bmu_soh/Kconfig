@@ -13,6 +13,15 @@ menu "BMU SOH Prediction"
         range 5 300
         depends on BMU_SOH_ENABLED
 
+    config BMU_SOH_TASK_STACK
+        int "SOH task stack size (bytes)"
+        default 6144
+        range 4096 16384
+        depends on BMU_SOH_ENABLED
+        help
+            Not measured on target yet: the task logs its stack high-water
+            mark after the first inference pass.
+
     config BMU_SOH_ARENA_KB
         int "TFLite arena size (KB)"
         default 16

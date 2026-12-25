@@ -13,6 +13,8 @@
 #endif
 
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
 #include "tensorflow/lite/schema/schema_generated.h"
@@ -21,6 +23,9 @@
 #include <cstring>
 
 static const char *TAG = "SOH";
+
+/* Au-dessus de la tâche idle seulement : la protection passe toujours devant. */
+#define SOH_TASK_PRIORITY 1
 
 /* ── Embedded model binary ────────────────────────────────────────── */
 
@@ -65,6 +70,18 @@ typedef struct {
 
 static bmu_soh_accum_t s_accum[BMU_MAX_BATTERIES];
 
+static TaskHandle_t s_task = NULL;
+static bmu_battery_manager_t *s_mgr = NULL;
+static bmu_protection_ctx_t  *s_prot = NULL;
+
+/* Voie vide : ni historique ni résultat ne passent à la batterie suivante. */
+static void reset_channel(int idx)
+{
+    s_soh_cache[idx] = -1.0f;
+    memset(&s_accum[idx], 0, sizeof(bmu_soh_accum_t));
+    s_accum[idx].v_min = 99999.0f;
+}
+
 /* ── Init ─────────────────────────────────────────────────────────── */
 
 esp_err_t bmu_soh_init(void)
@@ -72,9 +89,7 @@ esp_err_t bmu_soh_init(void)
     if (s_ready) return ESP_OK;
 
     for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
-        s_soh_cache[i] = -1.0f;
-        memset(&s_accum[i], 0, sizeof(bmu_soh_accum_t));
-        s_accum[i].v_min = 99999.0f;
+        reset_channel(i);
     }
 
     const tflite::Model *model = tflite::GetModel(model_start);
@@ -121,9 +136,17 @@ float bmu_soh_predict(bmu_battery_manager_t *mgr,
         return -1.0f;
 
     /* ── Collect raw features from existing APIs ── */
-    float v_mv = bmu_protection_get_voltage(prot, idx);
+    if (!mgr->ina_devices[idx].ready) {
+        reset_channel(idx);
+        return -1.0f;
+    }
+    /* Une lecture en échec n'est pas 0 A : l'échantillon est abandonné. */
     float i_a = 0.0f;
-    bmu_ina237_read_current(&mgr->ina_devices[idx], &i_a);
+    if (bmu_ina237_read_current(&mgr->ina_devices[idx], &i_a) != ESP_OK) {
+        return -1.0f;
+    }
+    float v_mv = bmu_protection_get_voltage(prot, idx);
+    if (v_mv <= 1000.0f) return -1.0f; /* pas de tension connue */
     float ah_d = bmu_battery_manager_get_ah_discharge(mgr, idx);
     float ah_c = bmu_battery_manager_get_ah_charge(mgr, idx);
 
@@ -228,7 +251,50 @@ void bmu_soh_update_all(bmu_battery_manager_t *mgr,
         if (soh >= 0.0f) {
             s_soh_cache[i] = soh;
         }
+        /* Durée d'une inférence non mesurée : la tâche idle (surveillée par
+         * le chien de garde) tourne entre deux voies. */
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
+}
+
+/* ── Task ─────────────────────────────────────────────────────────── */
+
+static void soh_task(void *pv)
+{
+    (void)pv;
+    bool stack_logged = false;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(CONFIG_BMU_SOH_UPDATE_INTERVAL_S * 1000));
+        const int nb = s_mgr->nb_ina; /* suit le hotplug */
+        bmu_soh_update_all(s_mgr, s_prot, nb);
+
+        /* Une inférence a tourné dès qu'un résultat est en cache */
+        bool inferred = false;
+        for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
+            if (s_soh_cache[i] >= 0.0f) inferred = true;
+        }
+        if (!stack_logged && inferred) {
+            stack_logged = true;
+            ESP_LOGI(TAG, "Pile libre minimale : %u octets",
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL));
+        }
+    }
+}
+
+esp_err_t bmu_soh_start_task(bmu_battery_manager_t *mgr,
+                             bmu_protection_ctx_t *prot)
+{
+    if (!s_ready || !mgr || !prot) return ESP_ERR_INVALID_STATE;
+    if (s_task != NULL) return ESP_OK;
+
+    s_mgr = mgr;
+    s_prot = prot;
+    if (xTaskCreate(soh_task, "soh", CONFIG_BMU_SOH_TASK_STACK, NULL,
+                    SOH_TASK_PRIORITY, &s_task) != pdPASS) {
+        s_task = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
 }
 
 float bmu_soh_get_cached(int idx)

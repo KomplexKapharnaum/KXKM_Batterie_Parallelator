@@ -11,7 +11,7 @@ BUILD     = build
 # Includes composants partagés (bmu_types.h nécessaire pour certaines suites)
 COMP_INC  = -I../components/bmu_types/include
 
-TESTS = test_protection test_vrm_topics test_ble_victron test_config_labels test_vedirect_parser test_i2c_bitbang \
+TESTS = test_protection test_ble_victron test_config_labels test_vedirect_parser test_i2c_bitbang \
         test_ble_soh test_health_score test_rint test_snapshot test_victron_gatt test_victron_scan \
         test_overcurrent
 BINS  = $(addprefix $(BUILD)/,$(TESTS))

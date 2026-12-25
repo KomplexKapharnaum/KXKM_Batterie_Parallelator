@@ -8,7 +8,7 @@ Client : KompleX KapharnaüM (Villeurbanne) — contact `nicolas.guichard@lehoop
 
 | Tâche | Location |
 |-------|----------|
-| Modifier le firmware ESP-IDF (production) | `firmware-idf/` |
+| Modify the ESP-IDF firmware (production, no IP network) | `firmware-idf/` |
 | Toucher l'Arduino legacy (sim-host tests) | `firmware/` |
 | App iOS native (CoreBluetooth) | `iosApp/` |
 | KMP Shared Kotlin | `kxkm-bmu-app/` |
@@ -20,9 +20,12 @@ Client : KompleX KapharnaüM (Villeurbanne) — contact `nicolas.guichard@lehoop
 ## Project Status
 
 - Kill_LIFE gates : S0-S2 ✅, S3 ⬜ (validation terrain)
-- Tests : 13 PlatformIO sim-host + 13 ESP-IDF host = 26 ✅
-- Memory budget : 81% flash (19% headroom sur 2MB OTA)
-- iOS ↔ firmware GATT : 100% parité (audit 2026-04-08)
+- ESP-IDF host tests: 12 suites (`firmware-idf/test/`)
+- ESP-IDF firmware: protection, LVGL screen, BLE + iOS app, Victron (VE.Direct,
+  SmartShunt emulation, BLE scanner); no WiFi, MQTT, InfluxDB, OTA, VRM or SNTP
+- Memory budget: to be measured again since the network removal
+- iOS ↔ firmware GATT: WiFi, MQTT and IP characteristics are neutralised in
+  the firmware (reads neutral, writes refused)
 
 ## Safety-Critical Rules
 

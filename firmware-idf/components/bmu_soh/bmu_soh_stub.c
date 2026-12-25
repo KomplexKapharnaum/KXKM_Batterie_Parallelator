@@ -14,6 +14,12 @@ void bmu_soh_update_all(bmu_battery_manager_t *mgr, bmu_protection_ctx_t *prot,
     (void)mgr; (void)prot; (void)nb_ina;
 }
 
+esp_err_t bmu_soh_start_task(bmu_battery_manager_t *mgr,
+                             bmu_protection_ctx_t *prot) {
+    (void)mgr; (void)prot;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
 float bmu_soh_get_cached(int idx) {
     (void)idx;
     return -1.0f;

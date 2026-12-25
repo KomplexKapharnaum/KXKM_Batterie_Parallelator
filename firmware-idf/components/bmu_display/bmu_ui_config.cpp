@@ -1,6 +1,5 @@
 #include "bmu_ui.h"
 #include "bmu_config.h"
-#include "bmu_wifi.h"
 #include "bmu_ble.h"
 #include "bsp/esp-bsp.h"
 #include "esp_log.h"
@@ -10,9 +9,6 @@
 static const char *TAG = "UI_CFG";
 
 static lv_obj_t *s_name_ta = NULL;
-static lv_obj_t *s_ssid_ta = NULL;
-static lv_obj_t *s_pass_ta = NULL;
-static lv_obj_t *s_mqtt_ta = NULL;
 
 /* Valeurs seuils — modifiées par les steppers */
 static uint16_t s_v_min  = 24000;
@@ -28,8 +24,6 @@ static lv_obj_t *s_vdiff_lbl = NULL;
 static lv_obj_t *s_ble_sw       = NULL;
 static lv_obj_t *s_bright_slider = NULL;
 
-static lv_obj_t *s_vrm_id_ta = NULL;
-static lv_obj_t *s_vrm_sw = NULL;
 static lv_obj_t *s_vic_key_ta = NULL;
 static lv_obj_t *s_vic_sw = NULL;
 
@@ -138,13 +132,12 @@ static lv_obj_t *section_label(lv_obj_t *parent, const char *text)
 }
 
 static lv_obj_t *create_textarea(lv_obj_t *parent, const char *initial_text,
-                                  bool password, int max_len)
+                                  int max_len)
 {
     lv_obj_t *ta = lv_textarea_create(parent);
     lv_textarea_set_one_line(ta, true);
     lv_textarea_set_max_length(ta, max_len);
     lv_textarea_set_text(ta, initial_text ? initial_text : "");
-    if (password) lv_textarea_set_password_mode(ta, true);
     lv_obj_set_width(ta, lv_pct(100));
     lv_obj_set_height(ta, 30);
     lv_obj_set_style_bg_color(ta, UI_COLOR_CARD, 0);
@@ -174,12 +167,10 @@ void bmu_ui_config_create(lv_obj_t *parent)
 
     /* --- Section : Nom appareil --- */
     section_label(cont, "NOM APPAREIL");
-    s_name_ta = create_textarea(cont, bmu_config_get_device_name(), false, 31);
+    s_name_ta = create_textarea(cont, bmu_config_get_device_name(), 31);
 
-    /* --- Section : WiFi --- */
-    section_label(cont, "WIFI");
-    s_ssid_ta = create_textarea(cont, bmu_config_get_wifi_ssid(), false, 31);
-    s_pass_ta = create_textarea(cont, bmu_config_get_wifi_password(), true, 63);
+    /* --- Section : WiFi (retiré du firmware) --- */
+    section_label(cont, "WIFI : non disponible");
 
     /* --- Section : Seuils protection --- */
     section_label(cont, "SEUILS PROTECTION");
@@ -195,9 +186,8 @@ void bmu_ui_config_create(lv_obj_t *parent)
     create_stepper(cont, "I max",  &s_steppers[2]);
     create_stepper(cont, "V diff", &s_steppers[3]);
 
-    /* --- Section : MQTT --- */
-    section_label(cont, "MQTT");
-    s_mqtt_ta = create_textarea(cont, bmu_config_get_mqtt_uri(), false, 63);
+    /* --- Section : MQTT (retiré du firmware) --- */
+    section_label(cont, "MQTT : non disponible");
 
     /* --- Section : Options --- */
     section_label(cont, "OPTIONS");
@@ -331,22 +321,9 @@ void bmu_ui_config_create(lv_obj_t *parent)
     /* --- Section : Victron --- */
     section_label(cont, "VICTRON");
 
-    s_vrm_id_ta = create_textarea(cont, bmu_config_get_vrm_portal_id(), false, 19);
+    section_label(cont, "VRM Cloud : non disponible");
 
-    lv_obj_t *vrm_row = lv_obj_create(cont);
-    lv_obj_set_size(vrm_row, lv_pct(100), 28);
-    lv_obj_set_flex_flow(vrm_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(vrm_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_bg_opa(vrm_row, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(vrm_row, 0, 0);
-    lv_obj_set_style_pad_all(vrm_row, 0, 0);
-    lv_obj_t *vrm_lbl = lv_label_create(vrm_row);
-    lv_label_set_text(vrm_lbl, "VRM Cloud");
-    lv_obj_set_style_text_color(vrm_lbl, UI_COLOR_TEXT_SEC, 0);
-    s_vrm_sw = lv_switch_create(vrm_row);
-    if (bmu_config_get_vrm_enabled()) lv_obj_add_state(s_vrm_sw, LV_STATE_CHECKED);
-
-    s_vic_key_ta = create_textarea(cont, bmu_config_get_victron_ble_key(), false, 32);
+    s_vic_key_ta = create_textarea(cont, bmu_config_get_victron_ble_key(), 32);
 
     lv_obj_t *vic_row = lv_obj_create(cont);
     lv_obj_set_size(vic_row, lv_pct(100), 28);
@@ -376,12 +353,7 @@ void bmu_ui_config_create(lv_obj_t *parent)
         if (lbl_txt && lbl_txt[0] != '\0') bmu_config_set_battery_label(s_label_edit_idx, lbl_txt);
         bmu_config_save_battery_labels();
         bmu_config_set_device_name(lv_textarea_get_text(s_name_ta));
-        bmu_config_set_wifi(lv_textarea_get_text(s_ssid_ta),
-                            lv_textarea_get_text(s_pass_ta));
         bmu_config_set_thresholds(s_v_min, s_v_max, s_i_max, s_v_diff);
-        bmu_config_set_mqtt_uri(lv_textarea_get_text(s_mqtt_ta));
-        bmu_config_set_vrm_portal_id(lv_textarea_get_text(s_vrm_id_ta));
-        bmu_config_set_vrm_enabled(lv_obj_has_state(s_vrm_sw, LV_STATE_CHECKED));
         bmu_config_set_victron_ble_key(lv_textarea_get_text(s_vic_key_ta));
         bmu_config_set_victron_ble_enabled(lv_obj_has_state(s_vic_sw, LV_STATE_CHECKED));
         ESP_LOGI("UI_CFG", "Config sauvegardee dans NVS");

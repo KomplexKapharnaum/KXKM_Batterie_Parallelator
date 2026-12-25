@@ -353,7 +353,7 @@ esp_err_t bmu_rint_measure(uint8_t battery_idx, bmu_rint_trigger_t trigger)
         xSemaphoreGive(s_mutex);
     }
 
-    /* ── Routage sortie (MQTT, InfluxDB, Display) ────────────────────── */
+    /* ── Routage sortie (journal, NVS) ────────────────────── */
     rint_output_route(battery_idx, trigger, &result);
 
     result_err = result.valid ? ESP_OK : ESP_ERR_INVALID_RESPONSE;

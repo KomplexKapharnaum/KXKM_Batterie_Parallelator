@@ -1,6 +1,6 @@
 /**
  * @file bmu_ble_system_svc.cpp
- * @brief Service GATT System — firmware, heap, uptime, WiFi IP, topology, solar.
+ * @brief Service GATT System — firmware, heap, uptime, IP (neutre), topology, solar.
  *
  * 6 characteristics (READ, certaines NOTIFY 10s).
  * UUIDs : Service 0x0002, Chars 0x0020..0x0025.
@@ -13,7 +13,6 @@
 #include "bmu_ble_victron_scan.h"
 #include "bmu_protection.h"
 #include "bmu_vedirect.h"
-#include "bmu_wifi.h"
 #include "bmu_config.h"
 
 #include "esp_log.h"
@@ -111,14 +110,9 @@ static int system_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         break;
     }
     case SYS_CHR_WIFI_IP: {
-        char ip[16] = {};
-        esp_err_t ret = bmu_wifi_get_ip(ip, sizeof(ip));
-        if (ret != ESP_OK || ip[0] == '\0') {
-            const char *disc = "disconnected";
-            rc = os_mbuf_append(ctxt->om, disc, strlen(disc));
-        } else {
-            rc = os_mbuf_append(ctxt->om, ip, strlen(ip));
-        }
+        /* Plus de réseau IP : valeur déjà utilisée hors connexion. */
+        const char *disc = "disconnected";
+        rc = os_mbuf_append(ctxt->om, disc, strlen(disc));
         break;
     }
     case SYS_CHR_TOPOLOGY: {

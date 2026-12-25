@@ -76,7 +76,7 @@ menu "BMU Protection Config"
         string "Nom du BMU (identifiant unique par installation)"
         default "kxkm-bmu"
         help
-            Nom utilise pour le BLE advertising, le topic MQTT (bmu/{name}/battery/N),
-            et le tag InfluxDB. Exemples: gocab, k-led1, k-led2, tender, kryole.
+            Nom utilise pour le BLE advertising.
+            Exemples: gocab, k-led1, k-led2, tender, kryole.
 
 endmenu

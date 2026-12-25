@@ -1,12 +1,9 @@
 #include "bmu_ui.h"
-#include "bmu_wifi.h"
-#include "bmu_mqtt.h"
 #include "bmu_ble.h"
 #include "bmu_ble_victron_scan.h"
 #include "bmu_climate.h"
 #include "bmu_vedirect.h"
 #include "bmu_storage.h"
-#include "bmu_sntp.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_app_desc.h"
@@ -73,8 +70,6 @@ int bmu_ui_debug_get_error_count(void) { return (int)error_count; }
 
 /* Section CONNEXION */
 static lv_obj_t *s_ble_dot  = NULL, *s_ble_lbl  = NULL;
-static lv_obj_t *s_wifi_dot = NULL, *s_wifi_lbl = NULL;
-static lv_obj_t *s_mqtt_dot = NULL, *s_mqtt_lbl = NULL;
 
 /* Section CLIMAT */
 static lv_obj_t *s_temp_lbl = NULL;
@@ -164,21 +159,12 @@ void bmu_ui_system_create(lv_obj_t *parent, bmu_ui_ctx_t *ctx)
     lv_obj_set_style_text_font(s_ble_lbl, &lv_font_montserrat_14, 0);
     lv_obj_align(s_ble_lbl, LV_ALIGN_TOP_LEFT, 16, 34);
 
-    /* WiFi */
-    s_wifi_dot = make_dot(parent, 60, 36);
-    s_wifi_lbl = (lv_obj_t *)lv_label_create(parent);
-    lv_label_set_text(s_wifi_lbl, "---");
-    lv_obj_set_style_text_color(s_wifi_lbl, UI_COLOR_TEXT_SEC, 0);
-    lv_obj_set_style_text_font(s_wifi_lbl, &lv_font_montserrat_14, 0);
-    lv_obj_align(s_wifi_lbl, LV_ALIGN_TOP_LEFT, 72, 34);
-
-    /* MQTT */
-    s_mqtt_dot = make_dot(parent, 200, 36);
-    s_mqtt_lbl = (lv_obj_t *)lv_label_create(parent);
-    lv_label_set_text(s_mqtt_lbl, "MQTT");
-    lv_obj_set_style_text_color(s_mqtt_lbl, UI_COLOR_TEXT_SEC, 0);
-    lv_obj_set_style_text_font(s_mqtt_lbl, &lv_font_montserrat_14, 0);
-    lv_obj_align(s_mqtt_lbl, LV_ALIGN_TOP_LEFT, 212, 34);
+    /* Réseau IP retiré du firmware */
+    lv_obj_t *net_lbl = (lv_obj_t *)lv_label_create(parent);
+    lv_label_set_text(net_lbl, "WiFi/MQTT: non disponible");
+    lv_obj_set_style_text_color(net_lbl, UI_COLOR_TEXT_DIM, 0);
+    lv_obj_set_style_text_font(net_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_align(net_lbl, LV_ALIGN_TOP_LEFT, 72, 34);
 
     /* ═══════════════════════════════════════════════════════════
      * Section 2 — CLIMAT  (y=58, hauteur ~20px)
@@ -271,23 +257,6 @@ void bmu_ui_system_update(bmu_ui_ctx_t *ctx)
     bool ble_ok = bmu_ble_is_connected();
     lv_obj_set_style_bg_color(s_ble_dot,
         ble_ok ? UI_COLOR_OK : UI_COLOR_TEXT_DIM, 0);
-
-    /* WiFi */
-    bool wifi_ok = bmu_wifi_is_connected();
-    lv_obj_set_style_bg_color(s_wifi_dot,
-        wifi_ok ? UI_COLOR_OK : UI_COLOR_TEXT_DIM, 0);
-    if (wifi_ok) {
-        char ip[20] = {};
-        bmu_wifi_get_ip(ip, sizeof(ip));
-        lv_label_set_text(s_wifi_lbl, ip);
-    } else {
-        lv_label_set_text(s_wifi_lbl, "WiFi");
-    }
-
-    /* MQTT */
-    bool mqtt_ok = bmu_mqtt_is_connected();
-    lv_obj_set_style_bg_color(s_mqtt_dot,
-        mqtt_ok ? UI_COLOR_OK : UI_COLOR_WARN, 0);
 
     /* ── Section 2 — CLIMAT ────────────────────────────────────── */
 

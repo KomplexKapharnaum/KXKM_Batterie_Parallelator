@@ -19,18 +19,28 @@ CONFIG_BMU_BLE_ENABLED=y
 CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
 CONFIG_APP_PROJECT_VER="2.0.0"
 
-# Flash 16 Mo + table de partitions custom (OTA 2 Mo, spiffs, fatfs)
+# Flash 16 Mo + table de partitions custom (app 2 Mo, fatfs)
 # sans ça l'app (~1,7 Mo) déborde la partition factory par défaut (1 Mo)
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
-# Victron Remote Monitoring + BLE Instant Readout
-# (le code bmu_config référence CONFIG_BMU_VRM_PORTAL_ID et
-#  CONFIG_BMU_VICTRON_BLE_KEY inconditionnellement)
-CONFIG_BMU_VRM_ENABLED=y
+# Victron BLE Instant Readout
+# (bmu_config référence CONFIG_BMU_VICTRON_BLE_KEY inconditionnellement)
 CONFIG_BMU_VICTRON_BLE_ENABLED=y
+
+# PSRAM octale du BOX-3, réglages de l'ancienne configuration du projet.
+# L'historique des courbes de l'écran est alloué en MALLOC_CAP_SPIRAM.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+# Une PSRAM en défaut ne doit pas empêcher app_main, donc la coupure à
+# l'aveugle du démarrage : absence tolérée, et pas de test mémoire au
+# démarrage (il fait abort() avant app_main s'il échoue).
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_MEMTEST=n
 
 # Tick 1 ms : les attentes courtes (pdMS_TO_TICKS(1..5)) ne tombent pas à 0
 CONFIG_FREERTOS_HZ=1000

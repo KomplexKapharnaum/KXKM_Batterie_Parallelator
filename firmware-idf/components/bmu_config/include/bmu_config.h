@@ -24,9 +24,6 @@ extern "C" {
 
 /* ── Limites buffers ───────────────────────────────────────────────── */
 #define BMU_CONFIG_NAME_MAX     32
-#define BMU_CONFIG_SSID_MAX     33   /* 802.11 max SSID = 32 + NUL */
-#define BMU_CONFIG_PASS_MAX     64
-#define BMU_CONFIG_URI_MAX      128
 
 /* ── Init / log ────────────────────────────────────────────────────── */
 
@@ -44,28 +41,11 @@ void bmu_config_log(void);
 esp_err_t   bmu_config_set_device_name(const char *name);
 const char *bmu_config_get_device_name(void);
 
-/* ── WiFi ──────────────────────────────────────────────────────────── */
-esp_err_t   bmu_config_set_wifi(const char *ssid, const char *password);
-const char *bmu_config_get_wifi_ssid(void);
-const char *bmu_config_get_wifi_password(void);
-
 /* ── Protection thresholds (runtime override des defauts Kconfig) ── */
 esp_err_t bmu_config_set_thresholds(uint16_t min_mv, uint16_t max_mv,
                                      uint16_t max_ma, uint16_t diff_mv);
 void      bmu_config_get_thresholds(uint16_t *min_mv, uint16_t *max_mv,
                                      uint16_t *max_ma, uint16_t *diff_mv);
-
-/* ── MQTT broker URI ───────────────────────────────────────────────── */
-esp_err_t   bmu_config_set_mqtt_uri(const char *uri);
-const char *bmu_config_get_mqtt_uri(void);
-
-/* ── VRM settings ─────────────────────────────────────────────────── */
-#define BMU_CONFIG_VRM_ID_MAX   20
-
-esp_err_t   bmu_config_set_vrm_portal_id(const char *id);
-const char *bmu_config_get_vrm_portal_id(void);
-esp_err_t   bmu_config_set_vrm_enabled(bool enabled);
-bool        bmu_config_get_vrm_enabled(void);
 
 /* ── BLE Victron settings ─────────────────────────────────────────── */
 #define BMU_CONFIG_BLE_KEY_MAX  33  /* 32 hex chars + NUL */

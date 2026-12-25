@@ -2,8 +2,10 @@
  * @file main.cpp
  * @brief KXKM BMU — ESP-IDF v5.4 (BOX-3)
  *
- * Init order: bus I2C + coupure aveugle → NVS → Display → BLE/WiFi → scan I2C
- *             → Protection → Cloud → tâche de protection + hotplug
+ * Init order: bus I2C + coupure aveugle → NVS → Display → BLE → scan I2C
+ *             → Protection → SOH → tâche de protection + hotplug
+ * Aucun réseau IP : ni WiFi, ni MQTT, ni OTA, ni heure murale (temps depuis
+ * le démarrage seulement).
  * I2C hotplug: tache FreeRTOS bmu_i2c_hotplug re-scanne le bus periodiquement.
  * L'absence de sensors I2C ne bloque JAMAIS le boot.
  */
@@ -14,20 +16,13 @@
 #include "bmu_protection_store.h"
 #include "bmu_battery_manager.h"
 #include "bmu_config.h"
-#include "bmu_wifi.h"
 #include "bmu_storage.h"
-#include "bmu_mqtt.h"
-#include "bmu_influx.h"
-#include "bmu_influx_store.h"
 #include "bmu_ble_victron_gatt.h"
 #include "bmu_ble_victron_scan.h"
-#include "bmu_sntp.h"
 #include "bmu_display.h"
 #include "bmu_ui.h"
 #include "bmu_vedirect.h"
 #include "bmu_climate.h"
-#include "bmu_ota.h"
-#include "bmu_vrm.h"
 #if CONFIG_BMU_SOH_ENABLED
 #include "bmu_soh.h"
 #endif
@@ -42,15 +37,12 @@
 #include "bmu_ble_victron.h"
 #endif
 #include "esp_log.h"
-#include "esp_spiffs.h"
 #include "bmu_types.h"
 #include "bsp/esp-box-3.h"
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
-#include <cstdio>
-#include <math.h>
 #include <cstring>
 
 /* Le second bus (bit-bang, batteries 17-32) n'est ni mesuré ni coupé par la
@@ -65,7 +57,6 @@ static const char *TAG = "MAIN";
 
 // ── Snapshot distribution queues ──
 static QueueHandle_t s_q_display  = NULL;
-static QueueHandle_t s_q_cloud    = NULL;
 static QueueHandle_t s_q_ble      = NULL;
 
 // ── Command queue → protection ──
@@ -73,215 +64,6 @@ static QueueHandle_t s_q_cmd      = NULL;
 
 QueueHandle_t bmu_get_cmd_queue(void) {
     return s_q_cmd;
-}
-
-/* ── Cloud telemetry task ──────────────────────────────────────────── */
-typedef struct {
-    bmu_protection_ctx_t  *prot;
-    bmu_battery_manager_t *mgr;
-    uint8_t               *nb_ina;   /* pointer — follows hotplug changes */
-    QueueHandle_t          q_snapshot;
-    SemaphoreHandle_t      nb_ina_mutex;
-} cloud_task_ctx_t;
-
-static void cloud_telemetry_task(void *pv)
-{
-    cloud_task_ctx_t *ctx = (cloud_task_ctx_t *)pv;
-    const TickType_t period = pdMS_TO_TICKS(10000);
-
-    ESP_LOGI("CLOUD", "Telemetry task started — period 10s");
-
-    for (;;) {
-        vTaskDelay(period);
-
-        // Peek latest snapshot
-        bmu_snapshot_t snap;
-        if (xQueuePeek(ctx->q_snapshot, &snap, 0) == pdTRUE) {
-            // Snapshot available — will use for telemetry in future refactor
-        }
-
-#if CONFIG_BMU_SOH_ENABLED
-        bmu_soh_update_all(ctx->mgr, ctx->prot, *ctx->nb_ina);
-#endif
-
-        if (!bmu_wifi_is_connected()) continue;
-
-#if CONFIG_BMU_INFLUX_DIRECT_ENABLED
-        /* Rejouer les données offline si présentes */
-        if (bmu_influx_store_has_pending()) {
-            int replayed = bmu_influx_store_replay();
-            if (replayed > 0) {
-                ESP_LOGI("CLOUD", "Replay offline: %d lignes renvoyées", replayed);
-            }
-        }
-#endif
-
-        uint8_t snap_ina = 0;
-        if (ctx->nb_ina_mutex && xSemaphoreTake(ctx->nb_ina_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-            snap_ina = *ctx->nb_ina;
-            xSemaphoreGive(ctx->nb_ina_mutex);
-        } else {
-            snap_ina = *ctx->nb_ina;
-        }
-        for (int i = 0; i < snap_ina; i++) {
-            float v_mv = bmu_protection_get_voltage(ctx->prot, i);
-            float ah_d = bmu_battery_manager_get_ah_discharge(ctx->mgr, i);
-            float ah_c = bmu_battery_manager_get_ah_charge(ctx->mgr, i);
-            bmu_battery_state_t state = bmu_protection_get_state(ctx->prot, i);
-
-            const char *state_str = "unknown";
-            switch (state) {
-                case BMU_STATE_CONNECTED:    state_str = "connected"; break;
-                case BMU_STATE_DISCONNECTED: state_str = "disconnected"; break;
-                case BMU_STATE_RECONNECTING: state_str = "reconnecting"; break;
-                case BMU_STATE_ERROR:        state_str = "error"; break;
-                case BMU_STATE_LOCKED:       state_str = "locked"; break;
-            }
-
-            float i_a = bmu_battery_manager_get_last_current_a(ctx->mgr, i);
-
-            int nb_sw = 0;
-            if (bmu_protection_get_switch_count(ctx->prot, i, &nb_sw) != ESP_OK) {
-                nb_sw = 0;
-            }
-
-            /* Build full payload with health metrics */
-            bmu_influx_battery_full_t full = {
-                .battery_id    = i,
-                .voltage_mv    = v_mv,
-                .current_a     = i_a,
-                .ah_discharge  = ah_d,
-                .ah_charge     = ah_c,
-                .state         = state_str,
-                .nb_switch     = nb_sw,
-                .r_ohmic_mohm  = NAN,
-                .r_total_mohm  = NAN,
-                .soh_percent   = NAN,
-                .balancer_duty = -1, /* équilibreur retiré */
-            };
-
-#if CONFIG_BMU_RINT_ENABLED
-            bmu_rint_result_t rint = bmu_rint_get_cached((uint8_t)i);
-            if (rint.valid) {
-                full.r_ohmic_mohm = rint.r_ohmic_mohm;
-                full.r_total_mohm = rint.r_total_mohm;
-            }
-#endif
-
-#if CONFIG_BMU_SOH_ENABLED
-            float soh = bmu_soh_get_cached(i);
-            if (soh >= 0) full.soh_percent = soh * 100.0f;
-#endif
-
-#if CONFIG_BMU_INFLUX_DIRECT_ENABLED
-            bmu_influx_write_battery_full(&full);
-#endif
-
-            /* MQTT — 0-indexed, V en volts, champs optionnels */
-            char payload[384];
-            int plen = snprintf(payload, sizeof(payload),
-                "{\"bat\":%d,\"v\":%.3f,\"i\":%.3f,"
-                "\"ah_d\":%.3f,\"ah_c\":%.3f,\"nb_switch\":%d,\"state\":\"%s\"",
-                i, v_mv / 1000.0f, i_a, ah_d, ah_c, nb_sw, state_str);
-
-            if (!isnan(full.r_ohmic_mohm)) {
-                plen += snprintf(payload + plen, sizeof(payload) - plen,
-                    ",\"r_ohm\":%.1f,\"r_tot\":%.1f",
-                    full.r_ohmic_mohm, full.r_total_mohm);
-            }
-            if (!isnan(full.soh_percent)) {
-                plen += snprintf(payload + plen, sizeof(payload) - plen,
-                    ",\"soh\":%.1f", full.soh_percent);
-            }
-            snprintf(payload + plen, sizeof(payload) - plen, "}");
-
-            char topic[64];
-            snprintf(topic, sizeof(topic), "bmu/%s/battery/%d",
-                     bmu_config_get_device_name(), i);  /* 0-indexed */
-            bmu_mqtt_publish(topic, payload, 0, 0, false);
-        }
-
-        /* ── Climate (AHT30) ── */
-        if (bmu_climate_is_available()) {
-            float t_c = bmu_climate_get_temperature();
-            float h_pct = bmu_climate_get_humidity();
-#if CONFIG_BMU_INFLUX_DIRECT_ENABLED
-            bmu_influx_write_climate(t_c, h_pct);
-#endif
-
-            char clim_payload[96];
-            snprintf(clim_payload, sizeof(clim_payload),
-                "{\"temp_c\":%.2f,\"humidity\":%.1f}", t_c, h_pct);
-            char clim_topic[64];
-            snprintf(clim_topic, sizeof(clim_topic), "bmu/%s/climate",
-                     bmu_config_get_device_name());
-            bmu_mqtt_publish(clim_topic, clim_payload, 0, 0, false);
-        }
-
-#if CONFIG_BMU_INFLUX_DIRECT_ENABLED
-        bmu_influx_flush();
-#endif
-
-        /* ── Solar telemetry ── */
-        if (bmu_vedirect_is_connected()) {
-            const bmu_vedirect_data_t *sol = bmu_vedirect_get_data();
-            if (sol && sol->valid) {
-                /* MQTT */
-                char solar_payload[192];
-                snprintf(solar_payload, sizeof(solar_payload),
-                    "{\"vpv\":%.1f,\"ppv\":%u,\"vbat\":%.2f,"
-                    "\"ibat\":%.2f,\"cs\":\"%s\",\"yield\":%lu,\"err\":%u}",
-                    sol->panel_voltage_v,
-                    (unsigned)sol->panel_power_w,
-                    sol->battery_voltage_v,
-                    sol->battery_current_a,
-                    bmu_vedirect_cs_name(sol->charge_state),
-                    (unsigned long)sol->yield_today_wh,
-                    (unsigned)sol->error_code);
-                char solar_topic[64];
-                snprintf(solar_topic, sizeof(solar_topic),
-                    "bmu/%s/solar", bmu_config_get_device_name());
-                bmu_mqtt_publish(solar_topic, solar_payload, 0, 0, false);
-
-#if CONFIG_BMU_INFLUX_DIRECT_ENABLED
-                /* InfluxDB */
-                char solar_tags[48];
-                snprintf(solar_tags, sizeof(solar_tags),
-                    "device=%s", bmu_config_get_device_name());
-                char solar_fields[128];
-                snprintf(solar_fields, sizeof(solar_fields),
-                    "vpv=%.1f,ppv=%ui,vbat=%.2f,ibat=%.2f,cs=%ui,yield=%lui",
-                    sol->panel_voltage_v,
-                    (unsigned)sol->panel_power_w,
-                    sol->battery_voltage_v,
-                    sol->battery_current_a,
-                    (unsigned)sol->charge_state,
-                    (unsigned long)sol->yield_today_wh);
-                bmu_influx_write("solar", solar_tags, solar_fields, 0);
-#endif
-            }
-        }
-    }
-}
-
-/* ── SPIFFS init ───────────────────────────────────────────────────── */
-static esp_err_t init_spiffs(void)
-{
-    esp_vfs_spiffs_conf_t conf = {
-        .base_path = "/spiffs",
-        .partition_label = "storage",
-        .max_files = 5,
-        .format_if_mount_failed = true
-    };
-    esp_err_t ret = esp_vfs_spiffs_register(&conf);
-    if (ret == ESP_OK) {
-        size_t total = 0, used = 0;
-        esp_spiffs_info("storage", &total, &used);
-        ESP_LOGI(TAG, "SPIFFS: total=%zu used=%zu", total, used);
-    } else {
-        ESP_LOGW(TAG, "SPIFFS mount failed: %s", esp_err_to_name(ret));
-    }
-    return ret;
 }
 
 /* ── app_main ──────────────────────────────────────────────────────── */
@@ -293,7 +75,7 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "══════════════════════════════════════════════");
 
     /* ── 0. Bus I2C BMU et coupure à l'aveugle ────────────────────────
-     * Avant écran, BLE et WiFi : après un reboot logiciel les TCA9535 gardent
+     * Avant écran et BLE : après un reboot logiciel les TCA9535 gardent
      * leurs sorties, et les voies restent fermées sans protection.
      * bsp_i2c_init() est idempotent, l'écran le rappelle ensuite. */
     static i2c_master_bus_handle_t i2c_bus = NULL;
@@ -326,19 +108,15 @@ extern "C" void app_main(void)
 
     /* ── 1b. Create RTOS queues ─────────────────────────────────────── */
     s_q_display  = xQueueCreate(1, sizeof(bmu_snapshot_t));
-    s_q_cloud    = xQueueCreate(1, sizeof(bmu_snapshot_t)); /* xQueueOverwrite : longueur 1 */
     s_q_ble      = xQueueCreate(1, sizeof(bmu_snapshot_t));
     s_q_cmd      = xQueueCreate(8, sizeof(bmu_cmd_t));
-    if (!s_q_display || !s_q_cloud || !s_q_ble || !s_q_cmd) {
+    if (!s_q_display || !s_q_ble || !s_q_cmd) {
         ESP_LOGE(TAG, "Failed to create RTOS queues");
         return;
     }
     ESP_LOGI(TAG, "RTOS queues created (snapshot + cmd)");
 
-    /* ── 2. SPIFFS (web assets) ────────────────────────────────────── */
-    init_spiffs();
-
-    /* ── 3. Display EN PREMIER (BSP init I2C_NUM_0 + I2C_NUM_1 dock) */
+    /* ── 2. Display EN PREMIER (BSP init I2C_NUM_0 + I2C_NUM_1 dock) */
     ESP_LOGI(TAG, "Init display...");
     static bmu_protection_ctx_t prot = {};
     static bmu_battery_manager_t mgr = {};
@@ -350,12 +128,7 @@ extern "C" void app_main(void)
         ESP_LOGW(TAG, "Display init failed: %s — continuing", esp_err_to_name(disp_ret));
     }
 
-    /* ── 4. WiFi+BLE coex (ordre critique) ───────────────────────────── */
-    /* Phase 1: WiFi alloc buffers + config STA (PAS de radio)
-     * Phase 2: BLE nimble_port_init (controller BT)
-     * Phase 3: WiFi start radio — coex BLE/WiFi gère le partage */
-    bmu_wifi_init();   /* buffers + config, pas de radio */
-
+    /* ── 3. BLE ──────────────────────────────────────────────────── */
 #ifdef CONFIG_BMU_BLE_ENABLED
     {
         esp_err_t ble_ret = bmu_ble_init(&prot, &mgr, 0);
@@ -367,20 +140,13 @@ extern "C" void app_main(void)
     }
 #endif
 
-    bmu_wifi_start();  /* lance la radio — BLE déjà init */
-
-    /* ── 5. Storage ──────────────────────────────────────────────────── */
+    /* ── 4. Storage ──────────────────────────────────────────────────── */
     bmu_fat_init();     /* internal FAT partition (config files, USB-editable) */
     bmu_usb_msc_init();   /* TinyUSB MSC (if enabled) */
     bmu_config_load_battery_labels();  /* /fatfs/batteries.cfg */
     /* SD externe montee a la demande pour garder un boot propre sans carte. */
 
-    /* ── 6. SNTP ───────────────────────────────────────────────────── */
-    if (bmu_wifi_is_connected()) {
-        bmu_sntp_init();
-    }
-
-    /* ── 7. I2C BMU — NON BLOQUANT ─────────────────────────────────── */
+    /* ── 5. I2C BMU — NON BLOQUANT ─────────────────────────────────── */
     /* bmu_i2c_init() recupere le handle d'un bus cree par le BSP. Si l'essai
      * du début a échoué, nouvel essai après l'écran. Si ca echoue encore, on
      * continue sans I2C. */
@@ -395,7 +161,7 @@ extern "C" void app_main(void)
         }
     }
 
-    /* ── 8. Scan I2C + init sensors (si bus ok) ──────────────────── */
+    /* ── 6. Scan I2C + init sensors (si bus ok) ──────────────────── */
     static bmu_ina237_t ina[BMU_MAX_BATTERIES] = {};
     static uint8_t nb_ina = 0;
     static SemaphoreHandle_t nb_ina_mutex = xSemaphoreCreateMutex();
@@ -461,7 +227,7 @@ extern "C" void app_main(void)
         bmu_ui_debug_log("I2C scan OK");
     }
 
-    /* ── 8a. Capteur climat AHT30 (apres scan BMU pour eviter la concurrence boot) ── */
+    /* ── 6b. Capteur climat AHT30 (apres scan BMU pour eviter la concurrence boot) ── */
     if (i2c_ok) {
         esp_err_t clim_ret = bmu_climate_init(i2c_bus);
         if (clim_ret == ESP_OK) {
@@ -473,13 +239,13 @@ extern "C" void app_main(void)
         }
     }
 
-    /* ── 9. Protection + Battery Manager ───────────────────────────── */
+    /* ── 7. Protection + Battery Manager ───────────────────────────── */
     ESP_ERROR_CHECK(bmu_protection_init(&prot, ina, nb_ina, tca, nb_tca));
 
     // Wire RTOS queues to protection
     bmu_protection_queues_t prot_queues = {
         .q_display  = s_q_display,
-        .q_cloud    = s_q_cloud,
+        .q_cloud    = NULL, /* plus de consommateur */
         .q_ble      = s_q_ble,
         .q_cmd      = s_q_cmd,
     };
@@ -493,8 +259,11 @@ extern "C" void app_main(void)
     }
 
 #if CONFIG_BMU_SOH_ENABLED
-    if (bmu_soh_init() == ESP_OK && nb_ina > 0) {
-        ESP_LOGI(TAG, "SOH predictor ready — %d batteries", nb_ina);
+    /* Tâche lancée même sans capteur : le hotplug peut en ajouter. */
+    esp_err_t soh_ret = bmu_soh_init();
+    if (soh_ret == ESP_OK) soh_ret = bmu_soh_start_task(&mgr, &prot);
+    if (soh_ret != ESP_OK) {
+        ESP_LOGW(TAG, "SOH indisponible : %s", esp_err_to_name(soh_ret));
     }
 #endif
 
@@ -510,7 +279,7 @@ extern "C" void app_main(void)
     disp_ctx.q_snapshot = s_q_display;
     bmu_display_request_update();
 
-    /* ── 9b. BLE Victron (si enabled) ──────────────────────────────── */
+    /* ── 7b. BLE Victron (si enabled) ──────────────────────────────── */
 #ifdef CONFIG_BMU_VICTRON_BLE_ENABLED
     bmu_ble_victron_init(&prot, &mgr, nb_ina);
 #endif
@@ -521,42 +290,13 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "Victron BLE scanner started");
 #endif
 
-    /* ── 10. Cloud (si WiFi) ───────────────────────────────────────── */
-#if CONFIG_BMU_INFLUX_DIRECT_ENABLED
-    /* Persistance offline de la voie directe (rejeu à la reconnexion WiFi).
-       Uniquement en mode InfluxDB direct ; en MQTT-only il n'y a pas de
-       buffer offline (cf. compromis QoS documenté). */
-    bmu_influx_store_init();
-#endif
-    if (bmu_wifi_is_connected()) {
-        bmu_mqtt_init();
-#if CONFIG_BMU_INFLUX_DIRECT_ENABLED
-        bmu_influx_init();
-#endif
-
-        /* Cloud telemetry task — push MQTT + InfluxDB toutes les 10s */
-        static cloud_task_ctx_t cloud_ctx = {};
-        cloud_ctx.prot = &prot;
-        cloud_ctx.mgr = &mgr;
-        cloud_ctx.nb_ina = &nb_ina;
-        cloud_ctx.q_snapshot = s_q_cloud;
-        cloud_ctx.nb_ina_mutex = nb_ina_mutex;
-        xTaskCreate(cloud_telemetry_task, "cloud", 4096, &cloud_ctx, 2, NULL);
-
-        /* VRM — publish to Victron cloud */
-        bmu_vrm_init(&prot, &mgr, nb_ina);
-    }
-
-    /* ── 12. VE.Direct ─────────────────────────────────────────────── */
+    /* ── 8. VE.Direct ─────────────────────────────────────────────── */
     bmu_vedirect_init();
-
-    /* ── 13. OTA validation ────────────────────────────────────────── */
-    bmu_ota_mark_valid();
 
     ESP_LOGI(TAG, "Init complete — heap: %lu — loop %dms",
              (unsigned long)esp_get_free_heap_size(), BMU_LOOP_PERIOD_MS);
 
-    /* ── 14. Start protection as autonomous FreeRTOS task ───────────── */
+    /* ── 9. Start protection as autonomous FreeRTOS task ───────────── */
     /* Period 200ms = 5 Hz. Always started if I2C bus is OK — the task
      * handles nb_ina=0 and invalid topology internally (iterates 0 to
      * nb_ina-1, gets updated via CMD_TOPOLOGY_CHANGED from hotplug). */
@@ -580,7 +320,7 @@ extern "C" void app_main(void)
             ESP_LOGI(TAG, "Protection task launched (period=%lums, prio=8, nb_ina=%d)",
                      (unsigned long)prot_period_ms, nb_ina);
 
-            /* ── 14b. I2C Hotplug, même si rien n'a été trouvé au démarrage.
+            /* ── 9b. I2C Hotplug, même si rien n'a été trouvé au démarrage.
              * Après la protection : il lève les maintiens qu'il ne motive pas. */
 #ifdef CONFIG_BMU_I2C_HOTPLUG_ENABLED
             bmu_hotplug_cfg_t hp_cfg = {
@@ -611,7 +351,7 @@ extern "C" void app_main(void)
         }
     }
 
-    /* ── 15. Start display updates (AFTER protection is running) ──── */
+    /* ── 10. Start display updates (AFTER protection is running) ──── */
     bmu_display_start_updates();
 
     /* Main task: idle loop (protection runs in its own task now) */
