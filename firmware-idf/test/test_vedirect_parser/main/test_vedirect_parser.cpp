@@ -1,133 +1,203 @@
-#ifdef NATIVE_TEST
-
-extern "C" void setUp(void) {}
-extern "C" void tearDown(void) {}
-
-#include "unity.h"
+/**
+ * VE.Direct input: compiles the production bmu_vedirect.cpp and runs its UART
+ * task on a byte stream. The task never returns, so the fake uart_read_bytes
+ * throws once the stream is consumed. Each feed() is one run of the task.
+ */
+#include <unity.h>
 #include <cstring>
-#include <cstdio>
-#include <cstdlib>
-#include <cstdint>
+#include <string>
 
-typedef struct {
-    float    battery_voltage_v;
-    float    battery_current_a;
-    float    panel_voltage_v;
-    uint16_t panel_power_w;
-    uint8_t  charge_state;
-    uint8_t  error_code;
-    uint32_t yield_today_wh;
-    bool     valid;
-} vedirect_data_t;
+#include "driver/uart.h"
+#include "freertos/task.h"
 
-static vedirect_data_t s_data;
+/* Real values: bmu_vedirect/Kconfig defaults, enabled by sdkconfig.defaults. */
+#define CONFIG_BMU_VEDIRECT_ENABLED       1
+#define CONFIG_BMU_VEDIRECT_UART_NUM      2
+#define CONFIG_BMU_VEDIRECT_TX_GPIO       (-1)
+#define CONFIG_BMU_VEDIRECT_RX_GPIO       21
+#define CONFIG_BMU_VEDIRECT_BAUD          19200
+#define CONFIG_BMU_VEDIRECT_TASK_STACK    4096
+#define CONFIG_BMU_VEDIRECT_TASK_PRIORITY 5
 
-static void parse_field(const char *label, const char *value)
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(m) ((void)(m))
+#define portEXIT_CRITICAL(m)  ((void)(m))
+
+static void (*s_task_fn)(void *);
+static BaseType_t capture_task(void (*f)(void *), const char *, uint32_t, void *, UBaseType_t, TaskHandle_t *)
 {
-    if (strcmp(label, "V") == 0) s_data.battery_voltage_v = atof(value) / 1000.0f;
-    else if (strcmp(label, "I") == 0) s_data.battery_current_a = atof(value) / 1000.0f;
-    else if (strcmp(label, "VPV") == 0) s_data.panel_voltage_v = atof(value) / 1000.0f;
-    else if (strcmp(label, "PPV") == 0) s_data.panel_power_w = (uint16_t)atoi(value);
-    else if (strcmp(label, "CS") == 0) s_data.charge_state = (uint8_t)atoi(value);
-    else if (strcmp(label, "ERR") == 0) s_data.error_code = (uint8_t)atoi(value);
-    else if (strcmp(label, "H20") == 0) s_data.yield_today_wh = (uint32_t)(atoi(value) * 10);
+    s_task_fn = f;
+    return pdPASS;
+}
+#define xTaskCreate capture_task
+
+#include "../../../components/bmu_vedirect/bmu_vedirect.cpp"
+
+/* ── Fakes ─────────────────────────────────────────────────────────── */
+static int64_t s_now_us;
+int64_t esp_timer_get_time(void) { return s_now_us; }
+
+static uart_config_t s_cfg;
+static int s_tx_pin, s_rx_pin;
+esp_err_t uart_param_config(uart_port_t, const uart_config_t *cfg) { s_cfg = *cfg; return ESP_OK; }
+esp_err_t uart_set_pin(uart_port_t, int tx, int rx, int, int) { s_tx_pin = tx; s_rx_pin = rx; return ESP_OK; }
+esp_err_t uart_driver_install(uart_port_t, int, int, int, void *, int) { return ESP_OK; }
+
+struct StreamEnd {};
+static std::string s_stream;
+static size_t s_pos;
+int uart_read_bytes(uart_port_t, void *buf, uint32_t, uint32_t)
+{
+    if (s_pos >= s_stream.size()) throw StreamEnd();
+    *static_cast<uint8_t *>(buf) = (uint8_t)s_stream[s_pos++];
+    return 1;
 }
 
-static bool validate_checksum(const uint8_t *frame, int len)
+static void feed(const std::string &bytes)
 {
+    s_stream = bytes;
+    s_pos = 0;
+    try { s_task_fn(nullptr); } catch (const StreamEnd &) {}
+}
+
+/* A block as sent by the charger: every byte, checksum included, sums to 0. */
+static std::string frame(const std::string &fields)
+{
+    std::string f = fields + "\r\nChecksum\t";
     uint8_t sum = 0;
-    for (int i = 0; i < len; i++) sum += frame[i];
-    return (sum == 0);
+    for (char c : f) sum = (uint8_t)(sum + (uint8_t)c);
+    f.push_back((char)(uint8_t)(0 - sum));
+    return f;
 }
+static const bmu_vedirect_data_t *data(void) { return bmu_vedirect_get_data(); }
 
-static bool parse_frame(const char *frame)
+void setUp(void)
 {
-    memset(&s_data, 0, sizeof(s_data));
-    const char *p = frame;
-    while (*p) {
-        const char *tab = strchr(p, '\t');
-        if (!tab) break;
-        char label[16] = {};
-        int llen = (int)(tab - p);
-        if (llen > 15) llen = 15;
-        memcpy(label, p, llen);
-        const char *eol = strchr(tab + 1, '\r');
-        if (!eol) eol = strchr(tab + 1, '\n');
-        if (!eol) eol = tab + 1 + strlen(tab + 1);
-        char value[32] = {};
-        int vlen = (int)(eol - tab - 1);
-        if (vlen > 31) vlen = 31;
-        memcpy(value, tab + 1, vlen);
-        if (strcmp(label, "Checksum") != 0) parse_field(label, value);
-        p = eol;
-        while (*p == '\r' || *p == '\n') p++;
-    }
-    s_data.valid = true;
-    return true;
+    s_now_us = 1000000;
+    memset(&s_public, 0, sizeof(s_public));
+}
+void tearDown(void) {}
+
+/* ── Tests ─────────────────────────────────────────────────────────── */
+void test_init_listens_on_gpio21_at_19200_without_tx(void)
+{
+    TEST_ASSERT_EQUAL(19200, s_cfg.baud_rate);
+    TEST_ASSERT_EQUAL(21, s_rx_pin);
+    TEST_ASSERT_EQUAL(UART_PIN_NO_CHANGE, s_tx_pin);
+    TEST_ASSERT_NOT_NULL(s_task_fn);
+}
+void test_no_frame_means_not_connected(void)
+{
+    TEST_ASSERT_FALSE(bmu_vedirect_is_connected());
+    TEST_ASSERT_FALSE(data()->valid);
+}
+void test_valid_frame_publishes_measures_in_volts_and_amps(void)
+{
+    feed(frame("\r\nV\t27140\r\nI\t12300\r\nVPV\t45200\r\nPPV\t340"));
+    TEST_ASSERT_TRUE(data()->valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 27.14f, data()->battery_voltage_v);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 12.3f, data()->battery_current_a);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 45.2f, data()->panel_voltage_v);
+    TEST_ASSERT_EQUAL_UINT16(340, data()->panel_power_w);
+}
+void test_negative_current_keeps_its_sign(void)
+{
+    feed(frame("\r\nI\t-500"));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -0.5f, data()->battery_current_a);
+}
+void test_states_and_yields_are_decoded(void)
+{
+    feed(frame("\r\nCS\t5\r\nMPPT\t2\r\nERR\t17\r\nH19\t1234\r\nH20\t125\r\nH21\t410"));
+    TEST_ASSERT_EQUAL_UINT8(5, data()->charge_state);
+    TEST_ASSERT_EQUAL_UINT8(2, data()->mppt_state);
+    TEST_ASSERT_EQUAL_UINT8(17, data()->error_code);
+    TEST_ASSERT_EQUAL_UINT32(12340, data()->yield_total_wh);
+    TEST_ASSERT_EQUAL_UINT32(1250, data()->yield_today_wh);
+    TEST_ASSERT_EQUAL_UINT16(410, data()->max_power_today_w);
+}
+void test_identity_fields_are_truncated_and_terminated(void)
+{
+    feed(frame("\r\nPID\t0xA05312345\r\nSER#\tHQ2112ABCDEFGHIJKLMNOP\r\nFW\t159"));
+    TEST_ASSERT_EQUAL_STRING("0xA0531", data()->product_id);
+    TEST_ASSERT_EQUAL_STRING("HQ2112ABCDEFGHIJKLM", data()->serial);
+    TEST_ASSERT_EQUAL_STRING("159", data()->firmware);
+}
+void test_load_output_on_and_off(void)
+{
+    feed(frame("\r\nLOAD\tON"));
+    TEST_ASSERT_TRUE(data()->load_on);
+    feed(frame("\r\nLOAD\tOFF"));
+    TEST_ASSERT_FALSE(data()->load_on);
+}
+void test_wrong_checksum_is_not_published(void)
+{
+    std::string f = frame("\r\nV\t27140");
+    f.back() = (char)(f.back() + 1);
+    feed(f);
+    TEST_ASSERT_FALSE(data()->valid);
+    TEST_ASSERT_FALSE(bmu_vedirect_is_connected());
+}
+void test_altered_value_byte_is_rejected_and_keeps_the_last_good_frame(void)
+{
+    std::string bad = frame("\r\nV\t27140");
+    bad[bad.find("27140")] = '9';
+    feed(frame("\r\nV\t26000") + bad);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 26.0f, data()->battery_voltage_v);
+}
+void test_parser_recovers_on_the_frame_after_a_bad_one(void)
+{
+    std::string bad = frame("\r\nPPV\t999");
+    bad.back() = (char)(bad.back() + 1);
+    feed(bad + frame("\r\nV\t27000"));
+    TEST_ASSERT_TRUE(data()->valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 27.0f, data()->battery_voltage_v);
+    TEST_ASSERT_EQUAL_UINT16(0, data()->panel_power_w);
+}
+void test_field_absent_from_a_frame_is_not_carried_over(void)
+{
+    feed(frame("\r\nPPV\t340") + frame("\r\nV\t27000"));
+    TEST_ASSERT_EQUAL_UINT16(0, data()->panel_power_w);
+}
+void test_overlong_label_and_value_are_bounded(void)
+{
+    feed(frame("\r\n" + std::string(300, 'A') + "\t1\r\nSER#\t" + std::string(300, '7') + "\r\nV\t27000"));
+    TEST_ASSERT_TRUE(data()->valid);
+    TEST_ASSERT_EQUAL_UINT32(19, strlen(data()->serial));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 27.0f, data()->battery_voltage_v);
+}
+void test_link_is_lost_after_five_seconds_of_silence(void)
+{
+    feed(frame("\r\nV\t27000"));
+    s_now_us += 4999000;
+    TEST_ASSERT_TRUE(bmu_vedirect_is_connected());
+    s_now_us += 1000;
+    TEST_ASSERT_FALSE(bmu_vedirect_is_connected());
+}
+void test_charge_state_names(void)
+{
+    TEST_ASSERT_EQUAL_STRING("Bulk", bmu_vedirect_cs_name(3));
+    TEST_ASSERT_EQUAL_STRING("Float", bmu_vedirect_cs_name(5));
+    TEST_ASSERT_EQUAL_STRING("Unknown", bmu_vedirect_cs_name(99));
 }
 
-void test_parse_voltage(void) {
-    parse_frame("V\t27140\r\n");
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 27.14f, s_data.battery_voltage_v);
-}
-void test_parse_current_positive(void) {
-    parse_frame("I\t12300\r\n");
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 12.3f, s_data.battery_current_a);
-}
-void test_parse_current_negative(void) {
-    parse_frame("I\t-500\r\n");
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, -0.5f, s_data.battery_current_a);
-}
-void test_parse_panel_voltage(void) {
-    parse_frame("VPV\t45200\r\n");
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 45.2f, s_data.panel_voltage_v);
-}
-void test_parse_panel_power(void) {
-    parse_frame("PPV\t340\r\n");
-    TEST_ASSERT_EQUAL_UINT16(340, s_data.panel_power_w);
-}
-void test_parse_charge_state(void) {
-    parse_frame("CS\t5\r\n");
-    TEST_ASSERT_EQUAL_UINT8(5, s_data.charge_state);
-}
-void test_parse_yield_today(void) {
-    parse_frame("H20\t125\r\n");
-    TEST_ASSERT_EQUAL_UINT32(1250, s_data.yield_today_wh);
-}
-void test_parse_multi_field(void) {
-    parse_frame("V\t27140\r\nI\t12300\r\nVPV\t45200\r\nPPV\t340\r\nCS\t5\r\nERR\t0\r\nH20\t125\r\n");
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 27.14f, s_data.battery_voltage_v);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 12.3f, s_data.battery_current_a);
-    TEST_ASSERT_EQUAL_UINT16(340, s_data.panel_power_w);
-    TEST_ASSERT_EQUAL_UINT8(5, s_data.charge_state);
-}
-void test_checksum_valid(void) {
-    uint8_t frame[] = {0x41, 0x09, 0x31, 0x0D, 0x0A};
-    uint8_t sum = 0;
-    for (int i = 0; i < 5; i++) sum += frame[i];
-    uint8_t full[6];
-    memcpy(full, frame, 5);
-    full[5] = (uint8_t)(0 - sum);
-    TEST_ASSERT_TRUE(validate_checksum(full, 6));
-}
-void test_checksum_invalid(void) {
-    uint8_t frame[] = {0x41, 0x09, 0x31, 0x0D, 0x0A, 0x00};
-    TEST_ASSERT_FALSE(validate_checksum(frame, 6));
-}
-
-int main(void) {
+int main(void)
+{
+    if (bmu_vedirect_init() != ESP_OK) return 1;
     UNITY_BEGIN();
-    RUN_TEST(test_parse_voltage);
-    RUN_TEST(test_parse_current_positive);
-    RUN_TEST(test_parse_current_negative);
-    RUN_TEST(test_parse_panel_voltage);
-    RUN_TEST(test_parse_panel_power);
-    RUN_TEST(test_parse_charge_state);
-    RUN_TEST(test_parse_yield_today);
-    RUN_TEST(test_parse_multi_field);
-    RUN_TEST(test_checksum_valid);
-    RUN_TEST(test_checksum_invalid);
+    RUN_TEST(test_init_listens_on_gpio21_at_19200_without_tx);
+    RUN_TEST(test_no_frame_means_not_connected);
+    RUN_TEST(test_valid_frame_publishes_measures_in_volts_and_amps);
+    RUN_TEST(test_negative_current_keeps_its_sign);
+    RUN_TEST(test_states_and_yields_are_decoded);
+    RUN_TEST(test_identity_fields_are_truncated_and_terminated);
+    RUN_TEST(test_load_output_on_and_off);
+    RUN_TEST(test_wrong_checksum_is_not_published);
+    RUN_TEST(test_altered_value_byte_is_rejected_and_keeps_the_last_good_frame);
+    RUN_TEST(test_parser_recovers_on_the_frame_after_a_bad_one);
+    RUN_TEST(test_field_absent_from_a_frame_is_not_carried_over);
+    RUN_TEST(test_overlong_label_and_value_are_bounded);
+    RUN_TEST(test_link_is_lost_after_five_seconds_of_silence);
+    RUN_TEST(test_charge_state_names);
     return UNITY_END();
 }
-
-#endif

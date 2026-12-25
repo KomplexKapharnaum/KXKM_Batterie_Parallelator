@@ -1,0 +1,2 @@
+# Second chemistry profile, layered on sdkconfig.defaults by the CI.
+CONFIG_BMU_CHEMISTRY_LIFEPO4_8S=y

@@ -1,124 +1,79 @@
-#ifndef NATIVE_TEST
-#define NATIVE_TEST
-#endif
-#include <unity.h>
-#include <string.h>
-#include "bmu_types.h"
+/**
+ * Snapshot published by the protection to the screen and BLE: runs the
+ * production protection through the harness of test_overcurrent (whose main()
+ * is renamed and whose cases are not run here).
+ */
+#define main overcurrent_suite_main
+#include "../../test_overcurrent/main/test_overcurrent.cpp"
+#undef main
 
-void setUp(void) {}
-void tearDown(void) {}
-
-void test_snapshot_zero_init(void) {
+static bmu_snapshot_t published(void)
+{
     bmu_snapshot_t snap;
-    memset(&snap, 0, sizeof(snap));
-    TEST_ASSERT_EQUAL_UINT8(0, snap.nb_batteries);
-    TEST_ASSERT_EQUAL_UINT16(0, snap.cycle_count);
-    TEST_ASSERT_FALSE(snap.topology_ok);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, snap.fleet_max_mv);
+    tick();
+    TEST_ASSERT_TRUE(xQueueReceive(q_disp, &snap, 0));
+    return snap;
 }
 
-void test_snapshot_populate_single_battery(void) {
-    bmu_snapshot_t snap;
-    memset(&snap, 0, sizeof(snap));
-    snap.nb_batteries = 1;
-    snap.topology_ok = true;
-    snap.cycle_count = 42;
-    snap.timestamp_ms = 12345;
-
-    snap.battery[0].voltage_mv = 27500.0f;
-    snap.battery[0].current_a = 3.5f;
-    snap.battery[0].state = BMU_STATE_CONNECTED;
-    snap.battery[0].health_score = 100;
-    snap.battery[0].nb_switches = 0;
-    snap.battery[0].balancer_active = false;
-
-    snap.fleet_max_mv = 27500.0f;
-    snap.fleet_mean_mv = 27500.0f;
-
-    TEST_ASSERT_EQUAL_UINT8(1, snap.nb_batteries);
-    TEST_ASSERT_FLOAT_WITHIN(0.1f, 27500.0f, snap.battery[0].voltage_mv);
-    TEST_ASSERT_EQUAL(BMU_STATE_CONNECTED, snap.battery[0].state);
+void test_snapshot_has_one_entry_per_sensor_with_its_measures(void)
+{
+    chip[2].bus_v = 27.2;
+    boot();
+    wire_queues();
+    tick();
+    chip[2].current_a = 3.5;
+    const bmu_snapshot_t s = published();
+    TEST_ASSERT_EQUAL_UINT8(NB_BAT, s.nb_batteries);
+    TEST_ASSERT_TRUE(s.topology_ok);
+    TEST_ASSERT_TRUE(s.store_ok);
+    TEST_ASSERT_FLOAT_WITHIN(4.0f, 27200.0f, s.battery[2].voltage_mv);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 3.5f, s.battery[2].current_a);
+    TEST_ASSERT_EQUAL(BMU_STATE_CONNECTED, s.battery[2].state);
+}
+void test_fleet_max_and_mean_ignore_an_open_channel(void)
+{
+    chip[2].bus_v = 27.3;
+    boot();
+    wire_queues();
+    tick();
+    TEST_ASSERT_EQUAL(ESP_OK, bmu_protection_web_switch(&prot, 1, false));
+    chip[1].bus_v = 27.4;
+    const bmu_snapshot_t s = published();
+    TEST_ASSERT_NOT_EQUAL(BMU_STATE_CONNECTED, s.battery[1].state);
+    TEST_ASSERT_FLOAT_WITHIN(4.0f, 27300.0f, s.fleet_max_mv);
+    TEST_ASSERT_FLOAT_WITHIN(4.0f, 27100.0f, s.fleet_mean_mv);
+}
+void test_fleet_max_and_mean_are_zero_when_nothing_is_connected(void)
+{
+    for (int i = 0; i < NB_BAT; i++) chip[i].bus_v = 10.0;
+    boot();
+    wire_queues();
+    const bmu_snapshot_t s = published();
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, s.fleet_max_mv);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, s.fleet_mean_mv);
+}
+void test_sensor_read_error_lowers_its_published_health_score(void)
+{
+    boot();
+    wire_queues();
+    TEST_ASSERT_EQUAL_UINT8(100, published().battery[0].health_score);
+    chip[0].read_errors = 1;
+    chip[0].read_error = ESP_FAIL;
+    const bmu_snapshot_t s = published();
+    TEST_ASSERT_LESS_THAN_UINT8(100, s.battery[0].health_score);
+    TEST_ASSERT_EQUAL_UINT8(100, s.battery[1].health_score);
 }
 
-void test_snapshot_fleet_max_ignores_disconnected(void) {
-    bmu_snapshot_t snap;
-    memset(&snap, 0, sizeof(snap));
-    snap.nb_batteries = 3;
-
-    snap.battery[0].voltage_mv = 27000.0f;
-    snap.battery[0].state = BMU_STATE_CONNECTED;
-    snap.battery[1].voltage_mv = 28000.0f;
-    snap.battery[1].state = BMU_STATE_DISCONNECTED;
-    snap.battery[2].voltage_mv = 27500.0f;
-    snap.battery[2].state = BMU_STATE_CONNECTED;
-
-    float max_v = 0;
-    for (int i = 0; i < snap.nb_batteries; i++) {
-        if (snap.battery[i].state == BMU_STATE_CONNECTED ||
-            snap.battery[i].state == BMU_STATE_RECONNECTING) {
-            if (snap.battery[i].voltage_mv > max_v)
-                max_v = snap.battery[i].voltage_mv;
-        }
-    }
-    snap.fleet_max_mv = max_v;
-
-    TEST_ASSERT_FLOAT_WITHIN(0.1f, 27500.0f, snap.fleet_max_mv);
-}
-
-void test_snapshot_max_batteries_fits(void) {
-    bmu_snapshot_t snap;
-    memset(&snap, 0, sizeof(snap));
-    snap.nb_batteries = BMU_MAX_BATTERIES;
-
-    for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
-        snap.battery[i].voltage_mv = 27000.0f + (float)i;
-        snap.battery[i].state = BMU_STATE_CONNECTED;
-        snap.battery[i].health_score = 100;
-    }
-
-    TEST_ASSERT_EQUAL_UINT8(32, snap.nb_batteries);
-    TEST_ASSERT_FLOAT_WITHIN(0.1f, 27031.0f, snap.battery[31].voltage_mv);
-}
-
-void test_snapshot_cmd_topology_changed(void) {
-    bmu_cmd_t cmd;
-    cmd.type = CMD_TOPOLOGY_CHANGED;
-    cmd.payload.topology.nb_ina = 16;
-    cmd.payload.topology.nb_tca = 4;
-
-    TEST_ASSERT_EQUAL(CMD_TOPOLOGY_CHANGED, cmd.type);
-    TEST_ASSERT_EQUAL_UINT8(16, cmd.payload.topology.nb_ina);
-    TEST_ASSERT_EQUAL_UINT8(4, cmd.payload.topology.nb_tca);
-}
-
-void test_snapshot_cmd_web_switch(void) {
-    bmu_cmd_t cmd;
-    cmd.type = CMD_WEB_SWITCH;
-    cmd.payload.web_switch.battery_idx = 3;
-    cmd.payload.web_switch.on = true;
-
-    TEST_ASSERT_EQUAL(CMD_WEB_SWITCH, cmd.type);
-    TEST_ASSERT_TRUE(cmd.payload.web_switch.on);
-}
-
-void test_device_global_idx_mapping(void) {
-    bmu_device_t dev;
-    dev.bus_id = 1;
-    dev.local_idx = 5;
-    dev.global_idx = 16 + 5;
-
-    TEST_ASSERT_EQUAL_UINT8(21, dev.global_idx);
-    TEST_ASSERT_EQUAL_UINT8(1, dev.bus_id);
-}
-
-int main(void) {
+int main(void)
+{
+    /* Same preparation as the harness main(). */
+    i2c_master_bus_handle_t bus = NULL;
+    if (bmu_i2c_init(&bus) != ESP_OK) return 1;
+    i2c_mutex = last_mutex;
     UNITY_BEGIN();
-    RUN_TEST(test_snapshot_zero_init);
-    RUN_TEST(test_snapshot_populate_single_battery);
-    RUN_TEST(test_snapshot_fleet_max_ignores_disconnected);
-    RUN_TEST(test_snapshot_max_batteries_fits);
-    RUN_TEST(test_snapshot_cmd_topology_changed);
-    RUN_TEST(test_snapshot_cmd_web_switch);
-    RUN_TEST(test_device_global_idx_mapping);
+    RUN_TEST(test_snapshot_has_one_entry_per_sensor_with_its_measures);
+    RUN_TEST(test_fleet_max_and_mean_ignore_an_open_channel);
+    RUN_TEST(test_fleet_max_and_mean_are_zero_when_nothing_is_connected);
+    RUN_TEST(test_sensor_read_error_lowers_its_published_health_score);
     return UNITY_END();
 }

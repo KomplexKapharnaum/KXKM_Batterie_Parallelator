@@ -2,7 +2,7 @@ name: ESP-IDF CI
 
 on:
   push:
-    branches: [main, victron]
+    branches: [main, victron, 'refonte/**']
     paths: ['firmware-idf/**', '.github/workflows/esp-idf-ci.yml']
   pull_request:
     paths: ['firmware-idf/**', '.github/workflows/esp-idf-ci.yml']
@@ -16,25 +16,35 @@ jobs:
   host-tests:
     name: Host Tests (Unity)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Run host tests
+      - name: Run host tests (both chemistry profiles)
         run: |
           cd firmware-idf/test
-          make all
+          make ci
 
   build:
-    name: ESP-IDF Build (v5.4)
+    name: ESP-IDF Build (v5.4, ${{ matrix.profile }})
     runs-on: ubuntu-latest
     container: espressif/idf:v5.4
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: liion_7s
+            defaults: sdkconfig.defaults
+          - profile: lifepo4_8s
+            defaults: sdkconfig.defaults;test/ci/sdkconfig.lifepo4
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
       - name: Build firmware
         shell: bash
+        env:
+          SDKCONFIG_DEFAULTS: ${{ matrix.defaults }}
         run: |
           # Le conteneur espressif/idf fournit idf.py mais l'entrypoint qui
           # source l'env est court-circuité par les run-steps GitHub Actions :
@@ -43,35 +53,43 @@ jobs:
           cd firmware-idf
           idf.py set-target esp32s3
           idf.py build
+      - name: Check safety settings of the generated sdkconfig
+        shell: bash
+        run: firmware-idf/test/ci/check_sdkconfig.sh firmware-idf/sdkconfig ${{ matrix.profile }}
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: kxkm-bmu-firmware
+          name: kxkm-bmu-firmware-${{ matrix.profile }}
           path: |
             firmware-idf/build/kxkm-bmu.bin
             firmware-idf/build/bootloader/bootloader.bin
             firmware-idf/build/partition_table/partition-table.bin
 
   memory-budget:
-    name: Memory Budget Gate
+    name: Memory Budget Gate (${{ matrix.profile }})
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [liion_7s, lifepo4_8s]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: kxkm-bmu-firmware
+          name: kxkm-bmu-firmware-${{ matrix.profile }}
           path: firmware-idf/build/
       - name: Check binary size
         run: |
           BIN="firmware-idf/build/kxkm-bmu.bin"
           PARTITION_SIZE=$((0x200000))
           BIN_SIZE=$(stat -c%s "$BIN")
+          MAX_PERCENT=70
           PERCENT=$(( BIN_SIZE * 100 / PARTITION_SIZE ))
           echo "Binary: $BIN_SIZE bytes ($PERCENT% of 2MB partition)"
-          if [ "$PERCENT" -gt 85 ]; then
-            echo "::error::Flash usage ${PERCENT}% exceeds 85% threshold"
+          if [ $(( BIN_SIZE * 100 )) -gt $(( PARTITION_SIZE * MAX_PERCENT )) ]; then
+            echo "::error::Flash usage ${PERCENT}% exceeds ${MAX_PERCENT}% threshold"
             exit 1
           fi
-          echo "Flash: ${PERCENT}% (max 85%)"
+          echo "Flash: ${PERCENT}% (max ${MAX_PERCENT}%)"

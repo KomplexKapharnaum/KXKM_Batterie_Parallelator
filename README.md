@@ -60,7 +60,7 @@ pio run -e kxkm-s3-16MB --target upload
 
 # Run all tests (no hardware needed)
 pio test -e sim-host          # 13 PlatformIO tests
-cd firmware-idf/test && make all  # 14 ESP-IDF host suites
+cd firmware-idf/test && make ci  # 13 ESP-IDF host suites
 
 # Cloud stack (kxkm-ai server)
 cd kxkm-api && cp .env.example .env && docker compose up -d
@@ -232,29 +232,30 @@ pio test -e sim-host
 | `test_mqtt_influx_codec` | 3 | JSON MQTT + topic parsing |
 | `test_emulation_bench` | - | Emulation benchmark |
 
-### ESP-IDF Host Tests (14 suites)
+### ESP-IDF Host Tests (13 suites)
 
 ```bash
-cd firmware-idf/test && make all
-make lifepo4   # test_overcurrent with the LiFePO4 8S profile
+cd firmware-idf/test && make ci
 ```
+
+`make ci` rebuilds and runs every suite, and `test_overcurrent` with both
+chemistry profiles. Every suite compiles production code.
 
 | Suite | Tests | Covers |
 |-------|:-----:|--------|
-| `test_overcurrent` | 222 | Protection, drivers, hotplug, R_int (real sources) |
-| `test_security` | 45 | BLE pairing rules, screen state/action rules (real headers) |
-| `test_ble_victron` | 25 | Instant Readout payload encoding |
+| `test_overcurrent` | 222 | Protection, drivers, hotplug, R_int sequence |
+| `test_security` | 45 | BLE pairing rules, screen state/action rules |
 | `test_soh_features` | 18 | SOH model inputs against the training scripts |
-| `test_rint` | 18 | R_int calculation |
-| `test_protection` | 13 | V/I/imbalance/lock state machine (copy) |
-| `test_config_labels` | 12 | Battery label management |
-| `test_health_score` | 10 | Health score |
-| `test_vedirect_parser` | 10 | VE.Direct frame parsing |
-| `test_i2c_bitbang` | 8 | Bit-bang I2C |
-| `test_victron_gatt` | 8 | GATT encoding (V, SOC, alarm, TTG, T) |
+| `test_victron_gatt` | 18 | SmartShunt GATT characteristics |
+| `test_rint` | 17 | R_int preconditions and computation |
+| `test_vedirect_parser` | 14 | VE.Direct parsing and checksum |
+| `test_victron_scan` | 12 | Received advertisements |
+| `test_ble_victron` | 11 | Emitted Instant Readout advertisements |
+| `test_config_labels` | 10 | Battery labels |
+| `test_health_score` | 9 | Device health score |
+| `test_i2c_bitbang` | 8 | Bit-bang I2C wire protocol |
 | `test_ble_soh` | 7 | SOH BLE payload |
-| `test_snapshot` | 7 | Snapshot structure |
-| `test_victron_scan` | 5 | Payload parsing, expiry, MAC, CID |
+| `test_snapshot` | 4 | Published snapshot |
 
 ### CI/CD Pipelines
 
@@ -262,7 +263,7 @@ make lifepo4   # test_overcurrent with the LiFePO4 8S profile
 |----------|---------|------|
 | `ci.yml` | push/PR | sim-host 13 tests pass |
 | `sim-host-tests.yml` | push/PR | + S3 build + RAM ≤75% + Flash ≤85% |
-| `esp-idf-ci.yml` | push/PR | + ESP-IDF host tests + flash ≤85% of 2MB OTA |
+| `esp-idf-ci.yml` | main, victron, refonte/**, PR | ESP-IDF host tests, build of both chemistry profiles, sdkconfig check, flash ≤70% of 2MB OTA |
 
 **Current flash usage**: 81% (1.69 MB / 2 MB OTA partition) — 19% headroom.
 

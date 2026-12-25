@@ -1,172 +1,139 @@
 /**
- * @file test_ble_soh.cpp
- * @brief Tests unitaires BLE SOH characteristic pack/unpack — host (Unity)
- *
- * Verifie le format binaire de la struct ble_soh_char_t (7 octets, little-endian).
- * Pas de hardware necessaire.
+ * BLE SOH characteristic (0x003A): compiles the production
+ * bmu_ble_battery_svc.cpp and reads the characteristic through the access
+ * callback of its service table. The byte layout is the contract with the app.
  */
-
 #include <unity.h>
-#include <cstdint>
 #include <cstring>
-#include <cmath>
 
-/* ── Struct miroir de bmu_ble_battery_svc.cpp ────────────────────────── */
+#define CONFIG_BMU_BLE_ENABLED             1
+#define CONFIG_BMU_BLE_SOH_ENABLED         1
+#define CONFIG_BMU_RINT_ENABLED            1
+#define CONFIG_BMU_BLE_RINT_MIN_INTERVAL_S 10
 
-typedef struct __attribute__((packed)) {
-    uint8_t  soh_pct;
-    uint16_t r_ohmic_mohm_x10;
-    uint16_t r_total_mohm_x10;
-    uint8_t  rint_valid;
-    uint8_t  soh_confidence;
-} ble_soh_char_t;
+#include "esp_timer.h"
+int esp_timer_stop(esp_timer_handle_t) { return 0; }
 
-static_assert(sizeof(ble_soh_char_t) == 7, "ble_soh_char_t must be 7 bytes");
+#include "../../../components/bmu_ble/bmu_ble_battery_svc.cpp"
 
-/* ── Helper: pack payload manually ───────────────────────────────────── */
+/* ── Fakes ─────────────────────────────────────────────────────────── */
+int64_t esp_timer_get_time(void) { return 0; }
+int esp_timer_create(const esp_timer_create_args_t *, esp_timer_handle_t *out) { *out = NULL; return 0; }
+int esp_timer_start_periodic(esp_timer_handle_t, uint64_t) { return 0; }
 
-static void build_test_payload(ble_soh_char_t *out,
-                                float soh_0_1,
-                                float r_ohmic_mohm, float r_total_mohm,
-                                bool valid, uint8_t confidence)
+static uint8_t s_nb;
+static float s_soh[BMU_MAX_BATTERIES];
+static bmu_rint_result_t s_rint[BMU_MAX_BATTERIES];
+extern "C" bmu_protection_ctx_t *bmu_ble_get_prot(void) { return NULL; }
+extern "C" bmu_battery_manager_t *bmu_ble_get_mgr(void) { return NULL; }
+extern "C" uint8_t bmu_ble_get_nb_ina(void) { return s_nb; }
+float bmu_soh_get_cached(int i) { return s_soh[i]; }
+bmu_rint_result_t bmu_rint_get_cached(uint8_t i) { return s_rint[i]; }
+esp_err_t bmu_rint_request(uint8_t) { return ESP_OK; }
+bmu_battery_state_t bmu_protection_get_state(bmu_protection_ctx_t *, int) { return BMU_STATE_DISCONNECTED; }
+float bmu_protection_get_voltage(bmu_protection_ctx_t *, int) { return 0; }
+esp_err_t bmu_protection_get_switch_count(bmu_protection_ctx_t *, int, int *n) { *n = 0; return ESP_OK; }
+float bmu_battery_manager_get_last_current_a(bmu_battery_manager_t *, int) { return 0; }
+float bmu_battery_manager_get_ah_discharge(bmu_battery_manager_t *, int) { return 0; }
+float bmu_battery_manager_get_ah_charge(bmu_battery_manager_t *, int) { return 0; }
+void ble_gatts_chr_updated(uint16_t) {}
+int ble_gatts_notify_custom(uint16_t, uint16_t, struct os_mbuf *) { return 0; }
+struct os_mbuf *ble_hs_mbuf_from_flat(const void *, uint16_t) { return NULL; }
+int os_mbuf_free_chain(struct os_mbuf *) { return 0; }
+
+/* ── Helpers ───────────────────────────────────────────────────────── */
+static struct os_mbuf s_om;
+static void read_soh(void)
 {
-    out->soh_pct           = (soh_0_1 >= 0.0f) ? (uint8_t)(soh_0_1 * 100.0f) : 0;
-    out->r_ohmic_mohm_x10  = (uint16_t)(r_ohmic_mohm * 10.0f);
-    out->r_total_mohm_x10  = (uint16_t)(r_total_mohm * 10.0f);
-    out->rint_valid        = valid ? 1 : 0;
-    out->soh_confidence    = confidence;
-}
-
-/* ── Helper: unpack from raw bytes (simulates app parser) ────────────── */
-
-typedef struct {
-    int   soh_pct;
-    float r_ohmic_mohm;
-    float r_total_mohm;
-    bool  rint_valid;
-    int   soh_confidence;
-} parsed_soh_t;
-
-static parsed_soh_t unpack_soh(const uint8_t *buf)
-{
-    parsed_soh_t p;
-    p.soh_pct       = buf[0];
-    p.r_ohmic_mohm  = (float)((uint16_t)(buf[1] | (buf[2] << 8))) / 10.0f;
-    p.r_total_mohm  = (float)((uint16_t)(buf[3] | (buf[4] << 8))) / 10.0f;
-    p.rint_valid    = buf[5] != 0;
-    p.soh_confidence = buf[6];
-    return p;
-}
-
-/* ── Tests ───────────────────────────────────────────────────────────── */
-
-void test_soh_pack_healthy_battery(void)
-{
-    ble_soh_char_t payload;
-    build_test_payload(&payload, 0.92f, 15.2f, 18.5f, true, 100);
-
-    const uint8_t *raw = (const uint8_t *)&payload;
-    parsed_soh_t p = unpack_soh(raw);
-
-    TEST_ASSERT_EQUAL_INT(92, p.soh_pct);
-    TEST_ASSERT_FLOAT_WITHIN(0.15f, 15.2f, p.r_ohmic_mohm);
-    TEST_ASSERT_FLOAT_WITHIN(0.15f, 18.5f, p.r_total_mohm);
-    TEST_ASSERT_TRUE(p.rint_valid);
-    TEST_ASSERT_EQUAL_INT(100, p.soh_confidence);
-}
-
-void test_soh_pack_invalid_rint(void)
-{
-    ble_soh_char_t payload;
-    build_test_payload(&payload, 0.85f, 0.0f, 0.0f, false, 50);
-
-    const uint8_t *raw = (const uint8_t *)&payload;
-    parsed_soh_t p = unpack_soh(raw);
-
-    TEST_ASSERT_EQUAL_INT(85, p.soh_pct);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, p.r_ohmic_mohm);
-    TEST_ASSERT_FALSE(p.rint_valid);
-    TEST_ASSERT_EQUAL_INT(50, p.soh_confidence);
-}
-
-void test_soh_pack_not_yet_computed(void)
-{
-    ble_soh_char_t payload;
-    build_test_payload(&payload, -1.0f, 0.0f, 0.0f, false, 0);
-
-    const uint8_t *raw = (const uint8_t *)&payload;
-    parsed_soh_t p = unpack_soh(raw);
-
-    TEST_ASSERT_EQUAL_INT(0, p.soh_pct);
-    TEST_ASSERT_FALSE(p.rint_valid);
-    TEST_ASSERT_EQUAL_INT(0, p.soh_confidence);
-}
-
-void test_soh_pack_boundary_100_percent(void)
-{
-    ble_soh_char_t payload;
-    build_test_payload(&payload, 1.0f, 5.0f, 6.0f, true, 100);
-
-    const uint8_t *raw = (const uint8_t *)&payload;
-    parsed_soh_t p = unpack_soh(raw);
-
-    TEST_ASSERT_EQUAL_INT(100, p.soh_pct);
-    TEST_ASSERT_FLOAT_WITHIN(0.05f, 5.0f, p.r_ohmic_mohm);
-    TEST_ASSERT_FLOAT_WITHIN(0.05f, 6.0f, p.r_total_mohm);
-}
-
-void test_soh_pack_high_resistance(void)
-{
-    /* R_ohmic = 200 mOhm -> x10 = 2000 (fits in uint16) */
-    ble_soh_char_t payload;
-    build_test_payload(&payload, 0.45f, 200.0f, 350.0f, true, 80);
-
-    const uint8_t *raw = (const uint8_t *)&payload;
-    parsed_soh_t p = unpack_soh(raw);
-
-    TEST_ASSERT_EQUAL_INT(45, p.soh_pct);
-    TEST_ASSERT_FLOAT_WITHIN(0.15f, 200.0f, p.r_ohmic_mohm);
-    TEST_ASSERT_FLOAT_WITHIN(0.15f, 350.0f, p.r_total_mohm);
-    TEST_ASSERT_TRUE(p.rint_valid);
-}
-
-void test_soh_struct_size(void)
-{
-    TEST_ASSERT_EQUAL_INT(7, sizeof(ble_soh_char_t));
-}
-
-void test_soh_multi_battery_concat(void)
-{
-    /* Simulate 4 batteries concatenated (as sent in BLE characteristic) */
-    uint8_t buf[7 * 4];
-    for (int i = 0; i < 4; i++) {
-        ble_soh_char_t payload;
-        float soh = 0.90f - (i * 0.05f);
-        float r_ohm = 10.0f + i * 5.0f;
-        float r_tot = 15.0f + i * 7.0f;
-        build_test_payload(&payload, soh, r_ohm, r_tot, true, 100 - i * 10);
-        memcpy(&buf[i * 7], &payload, 7);
+    const struct ble_gatt_chr_def *c = bmu_ble_battery_svc_defs()[0].characteristics;
+    for (; c->uuid; c++) {
+        if (reinterpret_cast<const ble_uuid128_t *>(c->uuid)->value[10] == 0x3A) break;
     }
-
-    /* Parse each battery from the concatenated buffer */
-    for (int i = 0; i < 4; i++) {
-        parsed_soh_t p = unpack_soh(&buf[i * 7]);
-        int expected_soh = (int)((0.90f - i * 0.05f) * 100.0f);
-        TEST_ASSERT_INT_WITHIN(1, expected_soh, p.soh_pct);
-        TEST_ASSERT_TRUE(p.rint_valid);
-        TEST_ASSERT_EQUAL_INT(100 - i * 10, p.soh_confidence);
-    }
+    TEST_ASSERT_NOT_NULL_MESSAGE(c->uuid, "characteristic 0x003A missing");
+    s_om.len = 0;
+    struct ble_gatt_access_ctxt ctxt = {BLE_GATT_ACCESS_OP_READ_CHR, &s_om};
+    TEST_ASSERT_EQUAL(0, c->access_cb(0, 0, &ctxt, c->arg));
+}
+static void battery(int i, float soh, float r_ohmic, float r_total, bool valid)
+{
+    s_soh[i] = soh;
+    s_rint[i] = {};
+    s_rint[i].r_ohmic_mohm = r_ohmic;
+    s_rint[i].r_total_mohm = r_total;
+    s_rint[i].valid = valid;
+}
+static void expect_entry(int i, uint8_t pct, uint16_t ohmic_x10, uint16_t total_x10,
+                         uint8_t valid, uint8_t confidence)
+{
+    const uint8_t e[7] = {pct, (uint8_t)ohmic_x10, (uint8_t)(ohmic_x10 >> 8),
+                          (uint8_t)total_x10, (uint8_t)(total_x10 >> 8), valid, confidence};
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(e, s_om.data + 7 * i, 7);
 }
 
-extern "C" void app_main(void)
+void setUp(void)
+{
+    s_nb = 1;
+    for (int i = 0; i < BMU_MAX_BATTERIES; i++) battery(i, -1.0f, 0, 0, false);
+}
+void tearDown(void) {}
+
+/* ── Tests ─────────────────────────────────────────────────────────── */
+void test_entry_is_seven_bytes(void)
+{
+    read_soh();
+    TEST_ASSERT_EQUAL(7, s_om.len);
+}
+void test_healthy_battery_layout(void)
+{
+    battery(0, 0.925f, 15.25f, 18.5f, true);
+    read_soh();
+    expect_entry(0, 92, 152, 185, 1, 100);
+}
+void test_invalid_rint_is_flagged(void)
+{
+    battery(0, 0.855f, 0, 0, false);
+    read_soh();
+    expect_entry(0, 85, 0, 0, 0, 100);
+}
+void test_soh_not_yet_computed_reads_zero_with_no_confidence(void)
+{
+    read_soh();
+    expect_entry(0, 0, 0, 0, 0, 0);
+}
+void test_full_health_is_100(void)
+{
+    battery(0, 1.0f, 5.0f, 6.0f, true);
+    read_soh();
+    expect_entry(0, 100, 50, 60, 1, 100);
+}
+void test_resistance_above_25_mohm_uses_both_bytes(void)
+{
+    battery(0, 0.455f, 200.0f, 350.0f, true);
+    read_soh();
+    expect_entry(0, 45, 2000, 3500, 1, 100);
+}
+void test_batteries_are_concatenated_in_channel_order(void)
+{
+    s_nb = 3;
+    battery(0, 0.905f, 10.0f, 15.0f, true);
+    battery(1, 0.855f, 15.0f, 22.0f, true);
+    battery(2, 0.805f, 20.0f, 29.0f, false);
+    read_soh();
+    TEST_ASSERT_EQUAL(21, s_om.len);
+    expect_entry(0, 90, 100, 150, 1, 100);
+    expect_entry(1, 85, 150, 220, 1, 100);
+    expect_entry(2, 80, 200, 290, 0, 100);
+}
+
+int main(void)
 {
     UNITY_BEGIN();
-    RUN_TEST(test_soh_struct_size);
-    RUN_TEST(test_soh_pack_healthy_battery);
-    RUN_TEST(test_soh_pack_invalid_rint);
-    RUN_TEST(test_soh_pack_not_yet_computed);
-    RUN_TEST(test_soh_pack_boundary_100_percent);
-    RUN_TEST(test_soh_pack_high_resistance);
-    RUN_TEST(test_soh_multi_battery_concat);
-    UNITY_END();
+    RUN_TEST(test_entry_is_seven_bytes);
+    RUN_TEST(test_healthy_battery_layout);
+    RUN_TEST(test_invalid_rint_is_flagged);
+    RUN_TEST(test_soh_not_yet_computed_reads_zero_with_no_confidence);
+    RUN_TEST(test_full_health_is_100);
+    RUN_TEST(test_resistance_above_25_mohm_uses_both_bytes);
+    RUN_TEST(test_batteries_are_concatenated_in_channel_order);
+    return UNITY_END();
 }

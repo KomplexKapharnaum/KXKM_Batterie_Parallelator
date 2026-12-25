@@ -1,77 +1,69 @@
-# Host-compiled Unity tests for ESP-IDF firmware
-# Usage: make all
+# Host-compiled Unity tests for the ESP-IDF firmware.
+#   make ci     full rebuild, every suite, both chemistry profiles
+#   make all    every suite, default profile (incremental)
 
+CC       ?= cc
 CXX      ?= g++
 CXXFLAGS  = -Wall -Wextra -DNATIVE_TEST -std=c++17
-UNITY_DIR = unity
-UNITY_SRC = $(UNITY_DIR)/unity.c
-UNITY_INC = -I$(UNITY_DIR)
 BUILD     = build
 
-# Includes composants partagés (bmu_types.h nécessaire pour certaines suites)
-COMP_INC  = -I../components/bmu_types/include
+# ── Unity (pinned version and checksums) ──────────────────────────
+UNITY_DIR = unity
+UNITY_URL = https://raw.githubusercontent.com/ThrowTheSwitch/Unity/v2.6.1/src
+UNITY_SHA_unity.h           = 9db174d3c2c6424fd35c0980c5941d124c5ebb0f48e8172f997a2aa9554b64ea
+UNITY_SHA_unity.c           = b90e735a54cf3b3765ab6caa955d11a1488ee73d9c6152cdc98576c2d17cb871
+UNITY_SHA_unity_internals.h = fcd8b3f6b412ac0ab599547eb8a30b6d7f3f0af77aab31f7a1822a2a8fc9a2b2
+UNITY_FILES = unity.h unity.c unity_internals.h
+UNITY_SRC = $(UNITY_DIR)/unity.c
+UNITY_INC = -I$(UNITY_DIR)
+SHA256   := $(shell command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo shasum -a 256)
 
-TESTS = test_protection test_ble_victron test_config_labels test_vedirect_parser test_i2c_bitbang \
-        test_ble_soh test_health_score test_rint test_snapshot test_victron_gatt test_victron_scan \
-        test_overcurrent test_security test_soh_features
-BINS  = $(addprefix $(BUILD)/,$(TESTS))
+SUITES = test_overcurrent test_security test_soh_features test_health_score test_snapshot test_rint \
+         test_vedirect_parser test_victron_scan test_ble_victron test_victron_gatt test_ble_soh \
+         test_config_labels test_i2c_bitbang
+BINS     = $(addprefix $(BUILD)/,$(SUITES))
+LIFEPO4  = $(BUILD)/test_overcurrent_lifepo4
+RUN_BINS = $(BINS)
 
-.PHONY: all clean download_unity run lifepo4
+.PHONY: all ci run lifepo4 clean unity check_suites
 
-all: download_unity $(BINS) run
+all: run
 
-download_unity:
-	@if [ ! -f $(UNITY_DIR)/unity.h ]; then \
-		echo "Downloading Unity..."; \
-		mkdir -p $(UNITY_DIR); \
-		curl -sL https://raw.githubusercontent.com/ThrowTheSwitch/Unity/v2.6.1/src/unity.h -o $(UNITY_DIR)/unity.h; \
-		curl -sL https://raw.githubusercontent.com/ThrowTheSwitch/Unity/v2.6.1/src/unity.c -o $(UNITY_DIR)/unity.c; \
-		curl -sL https://raw.githubusercontent.com/ThrowTheSwitch/Unity/v2.6.1/src/unity_internals.h -o $(UNITY_DIR)/unity_internals.h; \
-	fi
+# -B rebuilds every target, so an old build/ cannot give a stale green.
+ci:
+	$(MAKE) -B run RUN_BINS="$(BINS) $(LIFEPO4)"
 
-# Règle générique : toutes les suites sauf test_ble_soh
-$(BUILD)/%: %/main/*.cpp download_unity
-	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(UNITY_INC) $(COMP_INC) -o $@ $< $(UNITY_SRC)
+# A test_* directory that is not listed in SUITES would be silently skipped.
+check_suites:
+	@for d in test_*/; do \
+		case " $(SUITES) " in *" $${d%/} "*) ;; *) echo "suite not listed in SUITES: $${d%/}"; exit 1;; esac; \
+	done
 
-# test_ble_soh : entry point app_main() (style ESP-IDF), setUp/tearDown absents
-# On génère un wrapper qui fournit setUp(), tearDown() et main()
-$(BUILD)/test_ble_soh: test_ble_soh/main/test_ble_soh.cpp download_unity
-	@mkdir -p $(BUILD)
-	@printf 'extern "C" void app_main(void);\nextern "C" void setUp(void) {}\nextern "C" void tearDown(void) {}\nint main(void) { app_main(); return 0; }\n' > $(BUILD)/test_ble_soh_main.cpp
-	$(CXX) $(CXXFLAGS) $(UNITY_INC) -o $@ test_ble_soh/main/test_ble_soh.cpp $(BUILD)/test_ble_soh_main.cpp $(UNITY_SRC)
+# Downloads what is missing, then verifies all three files on every build.
+unity:
+	@mkdir -p $(UNITY_DIR)
+	@$(foreach f,$(UNITY_FILES),if [ ! -f $(UNITY_DIR)/$(f) ]; then \
+		echo "Downloading $(f)"; \
+		curl -fsSL $(UNITY_URL)/$(f) -o $(UNITY_DIR)/$(f).tmp && mv $(UNITY_DIR)/$(f).tmp $(UNITY_DIR)/$(f) || exit 1; \
+	fi; \
+	echo "$(UNITY_SHA_$(f))  $(UNITY_DIR)/$(f)" | $(SHA256) -c - >/dev/null || \
+		{ echo "Unity checksum mismatch: $(UNITY_DIR)/$(f)"; exit 1; };)
 
-# test_security : compile les règles de production BLE et écran (en-têtes purs)
-$(BUILD)/test_security: test_security/main/test_security.cpp ../components/bmu_ble/include/bmu_ble_logic.h \
-		../components/bmu_display/include/bmu_ui_logic.h ../components/bmu_types/include/bmu_types.h download_unity
-	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(UNITY_INC) $(COMP_INC) -I../components/bmu_ble/include \
-		-I../components/bmu_display/include -o $@ $< $(UNITY_SRC)
+# Every binary depends on every source, header, stub and Kconfig: coarse, but
+# an incremental build cannot keep a stale binary.
+ALL_DEPS = Makefile $(wildcard \
+	../components/*/*.cpp ../components/*/*.c ../components/*/include/*.h ../components/*/Kconfig \
+	test_*/main/*.cpp test_*/main/*.h test_*/main/*.inc \
+	test_overcurrent/stubs/*.h test_overcurrent/stubs/*/*.h stubs_io/*.h stubs_io/*/*.h)
 
-# test_soh_features : entrées du modèle SOH de production contre la référence
-# produite par scripts/ml (test_soh_features/gen_soh_reference.py).
-$(BUILD)/test_soh_features: test_soh_features/main/test_soh_features.cpp test_soh_features/main/soh_reference.h \
-		../components/bmu_soh/include/bmu_soh_window.h download_unity
-	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) $(UNITY_INC) -I../components/bmu_soh/include -o $@ $< $(UNITY_SRC)
+$(BINS) $(LIFEPO4): $(ALL_DEPS) | unity
 
-# test_overcurrent : compile les vrais composants INA237 + protection sur hôte.
-# Les CONFIG_BMU_* viennent des défauts du Kconfig réel de bmu_config.
-# EXTRA_CXXFLAGS=-DTEST_MAX_CURRENT_A=10.0f rejoue l'ancienne échelle.
+COMPONENTS = types config ina237 protection tca9535 rint soh i2c i2c_bitbang i2c_hotplug climate display \
+             vedirect ble ble_victron ble_victron_gatt ble_victron_scan
+COMP_INC = $(foreach c,$(COMPONENTS),-I../components/bmu_$(c)/include)
+
+# The CONFIG_BMU_* values come from the real Kconfig files.
 OC_GEN = $(BUILD)/overcurrent
-OC_INC = -Itest_overcurrent/stubs -I$(OC_GEN) \
-         $(foreach c,types config ina237 protection tca9535 rint soh i2c i2c_bitbang i2c_hotplug climate display,-I../components/bmu_$(c)/include)
-OC_SRC = test_overcurrent/main/test_overcurrent.cpp \
-         ../components/bmu_i2c/bmu_i2c.cpp \
-         ../components/bmu_climate/bmu_climate.cpp \
-         ../components/bmu_rint/bmu_rint.cpp \
-         ../components/bmu_ina237/bmu_ina237.cpp \
-         ../components/bmu_tca9535/bmu_tca9535.cpp \
-         ../components/bmu_protection/bmu_battery_manager.cpp \
-         ../components/bmu_i2c_hotplug/bmu_i2c_hotplug.cpp \
-         ../components/bmu_protection/bmu_protection_store.cpp \
-         ../components/bmu_protection/bmu_protection.cpp
-
 $(OC_GEN)/bmu_kconfig.h: ../components/bmu_config/Kconfig ../components/bmu_rint/Kconfig
 	@mkdir -p $(OC_GEN)
 	awk '$$1=="choice" {c=1} $$1=="endchoice" {c=0} $$1=="config" {n=$$2} \
@@ -80,27 +72,84 @@ $(OC_GEN)/bmu_kconfig.h: ../components/bmu_config/Kconfig ../components/bmu_rint
 	         if ($$3=="if") print "#if defined(CONFIG_" $$4 ")\n#define CONFIG_" n " " $$2 "\n#endif"; \
 	         else {print "#define CONFIG_" n " " $$2; n=""} }' $^ > $@
 
-OC_DEPS = $(OC_SRC) $(wildcard test_overcurrent/main/*.inc test_overcurrent/stubs/*.h test_overcurrent/stubs/*/*.h) $(OC_GEN)/bmu_kconfig.h
+BASE_INC = -Itest_overcurrent/stubs -I$(OC_GEN) $(COMP_INC)
+OC_FLAGS = -DCONFIG_BMU_I2C_BB_ENABLED=1 -DCONFIG_BMU_I2C_HOTPLUG_INTERVAL_S=10 \
+	-DCONFIG_BMU_I2C_HOTPLUG_STACK_SIZE=3072 -DCONFIG_BMU_I2C_HOTPLUG_TASK_PRIORITY=3 \
+	-Wno-missing-field-initializers
 
-# Même suite avec l'autre profil de chimie (le défaut est celui du Kconfig).
-lifepo4: download_unity $(BUILD)/test_overcurrent_lifepo4
-	./$(BUILD)/test_overcurrent_lifepo4
+# ── Protection harness: real drivers, protection and hotplug ─────
+OC_PROD = ../components/bmu_i2c/bmu_i2c.cpp \
+          ../components/bmu_climate/bmu_climate.cpp \
+          ../components/bmu_rint/bmu_rint.cpp \
+          ../components/bmu_ina237/bmu_ina237.cpp \
+          ../components/bmu_tca9535/bmu_tca9535.cpp \
+          ../components/bmu_protection/bmu_battery_manager.cpp \
+          ../components/bmu_i2c_hotplug/bmu_i2c_hotplug.cpp \
+          ../components/bmu_protection/bmu_protection_store.cpp \
+          ../components/bmu_protection/bmu_protection.cpp
+OC_SRC = test_overcurrent/main/test_overcurrent.cpp $(OC_PROD)
 
-$(BUILD)/test_overcurrent_lifepo4: EXTRA_CXXFLAGS += -DBMU_TEST_CHOIX_FORCE -DCONFIG_BMU_CHEMISTRY_LIFEPO4_8S=1
+# The same suite with the other chemistry profile (the default is Kconfig's).
+lifepo4: $(LIFEPO4)
+	./$(LIFEPO4)
 
-$(BUILD)/test_overcurrent $(BUILD)/test_overcurrent_lifepo4: $(OC_DEPS) download_unity
-	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) -DCONFIG_BMU_I2C_BB_ENABLED=1 -DCONFIG_BMU_I2C_HOTPLUG_INTERVAL_S=10 \
-		-DCONFIG_BMU_I2C_HOTPLUG_STACK_SIZE=3072 -DCONFIG_BMU_I2C_HOTPLUG_TASK_PRIORITY=3 -Wno-missing-field-initializers $(UNITY_INC) $(OC_INC) -o $@ $(OC_SRC) $(UNITY_SRC)
+$(LIFEPO4): EXTRA_CXXFLAGS += -DBMU_TEST_CHOIX_FORCE -DCONFIG_BMU_CHEMISTRY_LIFEPO4_8S=1
 
-run: $(BINS)
-	@echo "=== Running all host tests ==="
-	@failed=0; \
-	for t in $(BINS); do \
+$(BUILD)/test_overcurrent $(LIFEPO4): $(OC_GEN)/bmu_kconfig.h
+	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) $(OC_FLAGS) $(UNITY_INC) $(BASE_INC) -o $@ $(OC_SRC) $(UNITY_SRC)
+
+# Suites that include the harness.
+$(BUILD)/test_health_score $(BUILD)/test_snapshot: $(BUILD)/%: $(OC_GEN)/bmu_kconfig.h
+	$(CXX) $(CXXFLAGS) $(OC_FLAGS) $(UNITY_INC) $(BASE_INC) -o $@ $*/main/$*.cpp $(OC_PROD) $(UNITY_SRC)
+
+# test_rint includes bmu_rint.cpp itself.
+$(BUILD)/test_rint: $(OC_GEN)/bmu_kconfig.h
+	$(CXX) $(CXXFLAGS) $(OC_FLAGS) $(UNITY_INC) $(BASE_INC) -o $@ test_rint/main/test_rint.cpp \
+		$(filter-out %/bmu_rint.cpp,$(OC_PROD)) $(UNITY_SRC)
+
+# ── Pure headers ─────────────────────────────────────────────────
+$(BUILD)/test_security:
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(UNITY_INC) -I../components/bmu_types/include -I../components/bmu_ble/include \
+		-I../components/bmu_display/include -o $@ test_security/main/test_security.cpp $(UNITY_SRC)
+
+# SOH model inputs against the reference produced from scripts/ml.
+$(BUILD)/test_soh_features:
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) $(UNITY_INC) -I../components/bmu_soh/include -o $@ \
+		test_soh_features/main/test_soh_features.cpp $(UNITY_SRC)
+
+# ── Interface components (each test includes the component source) ──
+# Sanitizers: these parse bytes that come from a radio, a serial line or a file.
+SAN = -g -fsanitize=address,undefined -fno-sanitize-recover=all
+IO_SUITES = test_vedirect_parser test_victron_scan test_ble_victron test_victron_gatt test_ble_soh \
+            test_config_labels
+$(addprefix $(BUILD)/,$(IO_SUITES)): $(BUILD)/%: $(OC_GEN)/bmu_kconfig.h
+	$(CXX) $(CXXFLAGS) $(SAN) -Wno-missing-field-initializers -Wno-unused-parameter -DTEST_OUT_DIR='"$(BUILD)"' $(UNITY_INC) \
+		-Istubs_io $(BASE_INC) -o $@ $*/main/$*.cpp $(UNITY_SRC)
+
+# The bit-bang driver is C: compiled as C, then linked with the test.
+BB_DEFS = -DCONFIG_BMU_I2C_BB_ENABLED=1
+$(BUILD)/test_i2c_bitbang: $(OC_GEN)/bmu_kconfig.h
+	$(CC) -Wall -Wextra -std=gnu11 $(SAN) $(BB_DEFS) -Istubs_io $(BASE_INC) -c -o $(BUILD)/bmu_i2c_bitbang.o \
+		../components/bmu_i2c_bitbang/bmu_i2c_bitbang.c
+	$(CXX) $(CXXFLAGS) $(SAN) $(BB_DEFS) $(UNITY_INC) -Istubs_io $(BASE_INC) -o $@ \
+		test_i2c_bitbang/main/test_i2c_bitbang.cpp $(BUILD)/bmu_i2c_bitbang.o $(UNITY_SRC)
+
+# ── Run ──────────────────────────────────────────────────────────
+# Fails if a suite fails, runs no case, or if no suite ran at all.
+run: check_suites $(RUN_BINS)
+	@ran=0; failed=""; \
+	for t in $(RUN_BINS); do \
 		echo "--- $$t ---"; \
-		./$$t || failed=1; \
+		ASAN_OPTIONS=detect_leaks=0 ./$$t > $$t.log 2>&1; rc=$$?; \
+		cat $$t.log; \
+		ran=$$((ran+1)); \
+		if [ $$rc -ne 0 ] || ! grep -Eq '^[1-9][0-9]* Tests 0 Failures' $$t.log; then failed="$$failed $$t"; fi; \
 	done; \
-	if [ $$failed -ne 0 ]; then echo "SOME TESTS FAILED"; exit 1; fi
-	@echo "=== All tests passed ==="
+	if [ $$ran -eq 0 ]; then echo "NO SUITE RAN"; exit 1; fi; \
+	if [ -n "$$failed" ]; then echo "FAILED SUITES:$$failed"; exit 1; fi; \
+	echo "=== $$ran suite runs passed ==="
 
 clean:
 	rm -rf $(BUILD)
