@@ -7,12 +7,12 @@
  */
 
 #include "bmu_ui.h"
+#include "bmu_ui_security.h"
 #include "bmu_protection.h"
 #include "bmu_battery_manager.h"
 #include "bmu_climate.h"
 #include "esp_log.h"
 #include <cstdio>
-#include <cstring>
 
 static const char *TAG = "UI_DETAIL";
 
@@ -26,11 +26,11 @@ static lv_obj_t *s_val_labels[8] = {};    // labels valeurs numeriques
 static int s_battery_idx = -1;
 static bmu_ui_ctx_t *s_ctx_ref = NULL;
 static bmu_nav_state_t *s_nav_ref = NULL;
-static bmu_protection_ctx_t *s_prot = NULL;
-static bool s_switch_action = false;
-
-/* Attente du résultat d'une commande : deux cycles de protection et de la marge. */
-#define UI_CMD_TIMEOUT_MS 1000
+static lv_obj_t *s_cause_label = NULL;
+static lv_obj_t *s_action_btn = NULL;
+static lv_obj_t *s_action_label = NULL;
+static ui_action_t s_action = UI_ACTION_NONE; // action proposée par le bouton
+static ui_action_t s_confirm_action = UI_ACTION_NONE;
 
 static void load_runtime_voltage_window(int32_t *min_mv_out, int32_t *max_mv_out)
 {
@@ -49,19 +49,7 @@ static void load_runtime_voltage_window(int32_t *min_mv_out, int32_t *max_mv_out
     if (max_mv_out != NULL) *max_mv_out = (int32_t)max_mv;
 }
 
-/* ── Noms d'etats ─────────────────────────────────────────────────── */
-
-static const char *state_name(bmu_battery_state_t s)
-{
-    switch (s) {
-        case BMU_STATE_CONNECTED:    return "CONNECTED";
-        case BMU_STATE_DISCONNECTED: return "DISCONNECTED";
-        case BMU_STATE_RECONNECTING: return "RECONNECTING";
-        case BMU_STATE_ERROR:        return "ERROR";
-        case BMU_STATE_LOCKED:       return "LOCKED";
-        default:                     return "UNKNOWN";
-    }
-}
+/* ── Couleur d'etat ───────────────────────────────────────────────── */
 
 static lv_color_t state_color(bmu_battery_state_t s)
 {
@@ -70,7 +58,7 @@ static lv_color_t state_color(bmu_battery_state_t s)
         case BMU_STATE_DISCONNECTED: return UI_COLOR_ERR;
         case BMU_STATE_RECONNECTING: return UI_COLOR_WARN;
         case BMU_STATE_ERROR:        return UI_COLOR_ERR;
-        case BMU_STATE_LOCKED:       return UI_COLOR_TEXT_DIM;
+        case BMU_STATE_LOCKED:       return UI_COLOR_WARN;
         default:                     return UI_COLOR_TEXT_DIM;
     }
 }
@@ -95,42 +83,23 @@ static void update_chart_range(bmu_chart_history_t *hist)
 
 /* ── Dialog confirmation switch ──────────────────────────────────── */
 
-static void switch_confirm_cb(lv_event_t *e)
+static void do_switch_on(int idx)
 {
-    lv_obj_t *btn = (lv_obj_t *)lv_event_get_target(e);
-    lv_obj_t *msgbox = lv_obj_get_parent(lv_obj_get_parent(btn)); /* btn -> footer -> msgbox */
+    bmu_ui_request(s_ctx_ref->prot, CMD_WEB_SWITCH, idx, true, "Switch ON");
+}
 
-    const char *txt = lv_label_get_text(lv_obj_get_child(btn, 0));
-    if (txt && strcmp(txt, "Oui") == 0) {
-        /* Exécutée par la tâche de protection */
-        esp_err_t ret = bmu_protection_request(s_prot, CMD_WEB_SWITCH, (uint8_t)s_battery_idx,
-                                               s_switch_action, UI_CMD_TIMEOUT_MS);
-        ESP_LOGI(TAG, "Switch bat[%d] -> %s : %s", s_battery_idx,
-                 s_switch_action ? "ON" : "OFF", esp_err_to_name(ret));
-    }
-    lv_msgbox_close(msgbox);
+static void do_switch_off(int idx)
+{
+    bmu_ui_request(s_ctx_ref->prot, CMD_WEB_SWITCH, idx, false, "Switch OFF");
 }
 
 static void show_switch_confirm(bool on)
 {
-    s_switch_action = on;
-    s_prot = s_ctx_ref->prot;
-
-    lv_obj_t *msgbox = lv_msgbox_create(NULL);
-    lv_msgbox_add_title(msgbox, on ? "Switch ON" : "Switch OFF");
-
     char msg[64];
     snprintf(msg, sizeof(msg), "%s batterie %d ?",
              on ? "Connecter" : "Deconnecter", s_battery_idx + 1);
-    lv_msgbox_add_text(msgbox, msg);
-    lv_msgbox_add_close_button(msgbox);
-
-    lv_obj_t *btn_yes = lv_msgbox_add_footer_button(msgbox, "Oui");
-    lv_obj_t *btn_no  = lv_msgbox_add_footer_button(msgbox, "Non");
-    lv_obj_add_event_cb(btn_yes, switch_confirm_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_add_event_cb(btn_no,  switch_confirm_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_center(msgbox);
+    bmu_ui_confirm(on ? "Switch ON" : "Switch OFF", msg,
+                   on ? do_switch_on : do_switch_off, s_battery_idx);
 }
 
 /* ── Callbacks boutons ────────────────────────────────────────────── */
@@ -184,24 +153,23 @@ static void swipe_cb(lv_event_t *e)
 static void switch_on_btn_cb(lv_event_t *e)  { (void)e; show_switch_confirm(true);  }
 static void switch_off_btn_cb(lv_event_t *e) { (void)e; show_switch_confirm(false); }
 
-static void reset_btn_cb(lv_event_t *e)
+/* Acquitter, Deverrouiller ou Reintegrer, selon l'état au moment de l'appui */
+static void do_channel_action(int idx)
+{
+    bmu_cmd_type_t cmd;
+    if (!ui_action_command(s_confirm_action, &cmd)) return;
+    bmu_ui_request(s_ctx_ref->prot, cmd, idx, false, ui_action_label(s_confirm_action));
+}
+
+static void action_btn_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_ctx_ref == NULL) return;
-    /* Surcharge parc : le bouton acquitte le verrou unique du parc. */
-    if (bmu_protection_fleet_overload(s_ctx_ref->prot)) {
-        esp_err_t ack = bmu_protection_request(s_ctx_ref->prot, CMD_ACK_OVERLOAD,
-                                               (uint8_t)s_battery_idx, false, UI_CMD_TIMEOUT_MS);
-        ESP_LOGI(TAG, "Acquittement surcharge parc : %s", esp_err_to_name(ack));
-        return;
-    }
-    /* Sur une voie en ERROR, le bouton acquitte ; sinon il remet le compteur à
-     * zéro et lève LOCKED. La protection refuse si la cause est présente. */
-    const bool error = bmu_protection_get_state(s_ctx_ref->prot, s_battery_idx) == BMU_STATE_ERROR;
-    esp_err_t ret = bmu_protection_request(s_ctx_ref->prot, error ? CMD_ACK_ERROR : CMD_RESET,
-                                           (uint8_t)s_battery_idx, false, UI_CMD_TIMEOUT_MS);
-    ESP_LOGI(TAG, "%s BAT %d via display : %s", error ? "Acquittement" : "Reset compteur",
-             s_battery_idx + 1, esp_err_to_name(ret));
+    if (s_ctx_ref == NULL || s_action == UI_ACTION_NONE) return;
+    s_confirm_action = s_action;
+    char msg[64];
+    snprintf(msg, sizeof(msg), "%s la batterie %d ?",
+             ui_action_label(s_confirm_action), s_battery_idx + 1);
+    bmu_ui_confirm(ui_action_label(s_confirm_action), msg, do_channel_action, s_battery_idx);
 }
 
 /* ── Set nav state (appele depuis bmu_display.cpp) ────────────────── */
@@ -297,7 +265,7 @@ void bmu_ui_detail_create(lv_obj_t *parent, bmu_ui_ctx_t *ctx, int idx)
 
     /* ── Boutons actions (bas de l'ecran) ─────────────────────────── */
     lv_obj_t *btn_on = lv_button_create(s_panel);
-    lv_obj_set_size(btn_on, 80, 26);
+    lv_obj_set_size(btn_on, 90, 26);
     lv_obj_align(btn_on, LV_ALIGN_BOTTOM_LEFT, 4, -2);
     lv_obj_set_style_bg_color(btn_on, UI_COLOR_OK, 0);
     lv_obj_t *lbl_on = lv_label_create(btn_on);
@@ -308,8 +276,8 @@ void bmu_ui_detail_create(lv_obj_t *parent, bmu_ui_ctx_t *ctx, int idx)
     lv_obj_add_event_cb(btn_on, switch_on_btn_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *btn_off = lv_button_create(s_panel);
-    lv_obj_set_size(btn_off, 80, 26);
-    lv_obj_align(btn_off, LV_ALIGN_BOTTOM_MID, 0, -2);
+    lv_obj_set_size(btn_off, 90, 26);
+    lv_obj_align(btn_off, LV_ALIGN_BOTTOM_LEFT, 98, -2);
     lv_obj_set_style_bg_color(btn_off, UI_COLOR_ERR, 0);
     lv_obj_t *lbl_off = lv_label_create(btn_off);
     lv_label_set_text(lbl_off, "Switch OFF");
@@ -318,16 +286,26 @@ void bmu_ui_detail_create(lv_obj_t *parent, bmu_ui_ctx_t *ctx, int idx)
     lv_obj_center(lbl_off);
     lv_obj_add_event_cb(btn_off, switch_off_btn_cb, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *btn_reset = lv_button_create(s_panel);
-    lv_obj_set_size(btn_reset, 80, 26);
-    lv_obj_align(btn_reset, LV_ALIGN_BOTTOM_RIGHT, -4, -2);
-    lv_obj_set_style_bg_color(btn_reset, UI_COLOR_WARN, 0);
-    lv_obj_t *lbl_rst = lv_label_create(btn_reset);
-    lv_label_set_text(lbl_rst, "Reset");
-    lv_obj_set_style_text_font(lbl_rst, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(lbl_rst, lv_color_black(), 0);
-    lv_obj_center(lbl_rst);
-    lv_obj_add_event_cb(btn_reset, reset_btn_cb, LV_EVENT_CLICKED, NULL);
+    s_action_btn = lv_button_create(s_panel);
+    lv_obj_set_size(s_action_btn, 110, 26);
+    lv_obj_align(s_action_btn, LV_ALIGN_BOTTOM_RIGHT, -4, -2);
+    lv_obj_set_style_bg_color(s_action_btn, UI_COLOR_WARN, 0);
+    s_action_label = lv_label_create(s_action_btn);
+    lv_label_set_text(s_action_label, "");
+    lv_obj_set_style_text_font(s_action_label, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_action_label, lv_color_black(), 0);
+    lv_obj_center(s_action_label);
+    lv_obj_add_event_cb(s_action_btn, action_btn_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_action_btn, LV_OBJ_FLAG_HIDDEN);
+    s_action = UI_ACTION_NONE;
+
+    /* Cause en clair, sous le graphique */
+    s_cause_label = lv_label_create(s_panel);
+    lv_obj_set_width(s_cause_label, 152);
+    lv_label_set_text(s_cause_label, "");
+    lv_obj_set_style_text_color(s_cause_label, UI_COLOR_TEXT_SEC, 0);
+    lv_obj_set_style_text_font(s_cause_label, &lv_font_montserrat_14, 0);
+    lv_obj_align(s_cause_label, LV_ALIGN_TOP_LEFT, 0, 120);
 
     /* Premiere mise a jour */
     bmu_ui_detail_update(ctx, idx);
@@ -390,8 +368,19 @@ void bmu_ui_detail_update(bmu_ui_ctx_t *ctx, int idx)
         lv_label_set_text(s_val_labels[6], "---");
     }
 
-    lv_label_set_text(s_val_labels[7], state_name(state));
+    ui_channel_t channel;
+    bmu_ui_read_channel(ctx->prot, idx, &channel);
+    const ui_channel_view_t view = ui_channel_view(&channel);
+    lv_label_set_text(s_val_labels[7], view.etat);
     lv_obj_set_style_text_color(s_val_labels[7], state_color(state), 0);
+    lv_label_set_text(s_cause_label, view.cause);
+    s_action = view.action;
+    if (view.action == UI_ACTION_NONE) {
+        lv_obj_add_flag(s_action_btn, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_label_set_text(s_action_label, ui_action_label(view.action));
+        lv_obj_remove_flag(s_action_btn, LV_OBJ_FLAG_HIDDEN);
+    }
 
     /* Mettre a jour le graphique avec les donnees du ring buffer */
     if (s_chart != NULL && h != NULL && h->count > 0) {
@@ -432,6 +421,10 @@ void bmu_ui_detail_destroy(void)
     s_ser_v = NULL;
     s_ser_i = NULL;
     for (int i = 0; i < 8; i++) s_val_labels[i] = NULL;
+    s_cause_label = NULL;
+    s_action_btn = NULL;
+    s_action_label = NULL;
+    s_action = UI_ACTION_NONE;
 
     /* Mettre a jour l'etat de navigation */
     if (s_nav_ref != NULL) {

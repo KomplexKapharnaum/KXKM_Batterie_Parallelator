@@ -3,7 +3,10 @@
  * @brief NimBLE BLE init, GAP advertising, pairing/bonding — Phase 9.
  *
  * Initialise le stack NimBLE, configure 3 services GATT (Battery, System, Control),
- * demarre l'advertising BLE connectable avec bonding Secure Connections.
+ * demarre l'advertising BLE connectable.
+ *
+ * Appairage : Secure Connections avec code à 6 chiffres affiché sur l'écran,
+ * seulement pendant une fenêtre ouverte depuis l'écran tactile.
  */
 #include "sdkconfig.h"
 
@@ -11,12 +14,16 @@
 
 #include "bmu_ble.h"
 #include "bmu_ble_internal.h"
+#include "bmu_ble_logic.h"
 
 #include "esp_log.h"
 #include "esp_nimble_hci.h"
+#include "esp_random.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
+#include "host/ble_sm.h"
+#include "host/ble_store.h"
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
@@ -25,7 +32,26 @@
 #include "bmu_ble_victron_gatt.h"
 
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <atomic>
+
+#if defined(CONFIG_BT_NIMBLE_SM_LEGACY)
+#error "CONFIG_BT_NIMBLE_SM_LEGACY doit rester désactivé (sdkconfig à régénérer)"
+#endif
+#if !defined(CONFIG_BT_NIMBLE_NVS_PERSIST)
+#error "CONFIG_BT_NIMBLE_NVS_PERSIST doit être activé (sdkconfig à régénérer)"
+#endif
+
+/* Déclarée par aucun en-tête public (cf. exemple bleprph de l'IDF). */
+extern "C" void ble_store_config_init(void);
+
+static_assert(CONFIG_BMU_BLE_MAX_CONNECTIONS <= BLE_LOGIC_MAX_LINKS,
+              "table des liens trop petite");
+
+#define PAIRING_WINDOW_MS    (CONFIG_BMU_BLE_PAIRING_WINDOW_S * 1000LL)
+#define UNPAIRED_TIMEOUT_MS  (CONFIG_BMU_BLE_UNPAIRED_TIMEOUT_S * 1000LL)
+#define UNPAIRED_SHORT_MS    (CONFIG_BMU_BLE_UNPAIRED_SHORT_S * 1000LL)
 
 static const char *TAG = "BLE";
 
@@ -35,15 +61,385 @@ static bmu_battery_manager_t *s_mgr    = NULL;
 static uint8_t                s_nb_ina = 0;
 static std::atomic<int>       s_connected_count{0};
 
-/* Fenêtre d'autorisation de re-pairing (audit sécu) : 0 = fermée.
- * Ouverte par l'écran via bmu_ble_allow_repair() ; un REPEAT_PAIRING n'est
- * accepté que pendant cette fenêtre. */
-static int64_t s_repair_allowed_until_ms = 0;
+/* Appairage et liens : partagés entre la tâche NimBLE, le timer de
+ * surveillance et l'écran. Aucun appel NimBLE ni journal sous le verrou. */
+static portMUX_TYPE         s_sec_mux = portMUX_INITIALIZER_UNLOCKED;
+static ble_pairing_window_t s_window = {};
+static ble_passkey_t        s_passkey = {};
+static ble_links_t          s_links = {};
+static std::atomic<bool>    s_started{false};
+static esp_timer_handle_t   s_sec_timer = NULL;
+static ble_store_write_fn  *s_store_write = NULL;
+static ble_store_read_fn   *s_store_read = NULL;
+static std::atomic<int>     s_forget{BMU_BLE_FORGET_IDLE};
 
-void bmu_ble_allow_repair(uint32_t window_ms)
+/* Liaison retirée pour un réappairage, rendue s'il n'aboutit pas. */
+typedef struct {
+    bool     active;
+    bool     has_our, has_peer, has_rpa;
+    uint16_t conn;
+    struct ble_store_value_sec our, peer;
+    struct ble_store_value_rpa_rec rpa;
+} saved_bond_t;
+static saved_bond_t s_saved = {};
+
+static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
+
+static void drop_link(uint16_t conn)
 {
-    s_repair_allowed_until_ms = (esp_timer_get_time() / 1000) + (int64_t)window_ms;
-    ESP_LOGW(TAG, "Fenêtre de réappairage ouverte %u ms", (unsigned)window_ms);
+    const int rc = ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+    if (rc != 0 && rc != BLE_HS_ENOTCONN && rc != BLE_HS_EALREADY) {
+        ESP_LOGW(TAG, "ble_gap_terminate conn=%d rc=%d", conn, rc);
+    }
+}
+
+static bool addr_is_zero(const ble_addr_t *a)
+{
+    static const uint8_t zero[6] = {};
+    return memcmp(a->val, zero, sizeof(zero)) == 0;
+}
+
+static bool peer_is_bonded(const ble_addr_t *peer_id_addr)
+{
+    if (addr_is_zero(peer_id_addr)) return false; /* joker du stockage */
+    struct ble_store_key_sec key = {};
+    struct ble_store_value_sec value = {};
+    key.peer_addr = *peer_id_addr;
+    return ble_store_read_peer_sec(&key, &value) == 0;
+}
+
+static uint8_t bond_count(void)
+{
+    ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
+    int n = 0;
+    if (ble_store_util_bonded_peers(peers, &n, CONFIG_BT_NIMBLE_MAX_BONDS) != 0) return 0;
+    return (uint8_t)n;
+}
+
+/* Liaison d'un pair, lue depuis le rappel d'écriture : il est appelé sous le
+ * verrou de l'hôte, donc par le rappel de lecture et non par ble_store_read_*. */
+static bool bonded_in_store(const ble_addr_t *addr)
+{
+    union ble_store_key key = {};
+    union ble_store_value value;
+    key.sec.peer_addr = *addr;
+    return s_store_read(BLE_STORE_OBJ_TYPE_PEER_SEC, &key, &value) == 0 ||
+           s_store_read(BLE_STORE_OBJ_TYPE_OUR_SEC, &key, &value) == 0;
+}
+
+/* Écritures du stockage, filtrées par type (règles : ble_store_verdict). */
+static int store_write_filtered(int obj_type, const union ble_store_value *val)
+{
+    ble_record_t r = {};
+    const ble_addr_t *addr = NULL;
+    switch (obj_type) {
+    case BLE_STORE_OBJ_TYPE_OUR_SEC:
+    case BLE_STORE_OBJ_TYPE_PEER_SEC:
+        r.kind = BLE_REC_KEY;
+        addr = &val->sec.peer_addr;
+        r.authenticated = val->sec.authenticated;
+        r.sc = val->sec.sc;
+        r.key_size = val->sec.key_size;
+        break;
+    case BLE_STORE_OBJ_TYPE_CCCD:
+        r.kind = BLE_REC_CCCD;
+        addr = &val->cccd.peer_addr;
+        break;
+    case BLE_STORE_OBJ_TYPE_PEER_ADDR:
+        r.kind = BLE_REC_PEER_ADDR;
+        addr = &val->rpa_rec.peer_addr;
+        break;
+    case BLE_STORE_OBJ_TYPE_LOCAL_IRK:
+        r.kind = BLE_REC_LOCAL_IRK;
+        break;
+    default:
+        r.kind = BLE_REC_OTHER;
+        break;
+    }
+    if (addr != NULL) {
+        r.addr_zero = addr_is_zero(addr);
+        if (r.kind != BLE_REC_KEY && !r.addr_zero) r.peer_bonded = bonded_in_store(addr);
+    }
+
+    switch (ble_store_verdict(&r)) {
+    case BLE_STORE_SKIP:   return 0;
+    case BLE_STORE_REFUSE: return BLE_HS_EREJECT;
+    default:               break;
+    }
+    const int rc = s_store_write(obj_type, val);
+    /* Table des abonnements pleine : non mémorisé, l'abonnement reste valable.
+     * Ne pas passer par le rappel de statut : rendre 0 y ferait réessayer
+     * sans fin (ble_store_write). */
+    if (rc == BLE_HS_ESTORE_CAP && r.kind == BLE_REC_CCCD) return 0;
+    return rc;
+}
+
+/* Retire la liaison d'une adresse en la gardant de côté. */
+static bool bond_set_aside(uint16_t conn, const ble_addr_t *addr)
+{
+    saved_bond_t b = {};
+    struct ble_store_key_sec key = {};
+    key.peer_addr = *addr;
+    b.has_our = ble_store_read_our_sec(&key, &b.our) == 0;
+    b.has_peer = ble_store_read_peer_sec(&key, &b.peer) == 0;
+    struct ble_store_key_rpa_rec rpa_key = {};
+    rpa_key.peer_rpa_addr = *addr;
+    b.has_rpa = ble_store_read_rpa_rec(&rpa_key, &b.rpa) == 0;
+    if (!b.has_our && !b.has_peer) return false;
+    b.active = true;
+    b.conn = conn;
+
+    portENTER_CRITICAL(&s_sec_mux);
+    const bool free_slot = !s_saved.active;
+    if (free_slot) s_saved = b;
+    portEXIT_CRITICAL(&s_sec_mux);
+    return free_slot;
+}
+
+/* Fin du réappairage de ce lien : liaison rendue (restore) ou oubliée. */
+static void bond_settle(uint16_t conn, bool restore)
+{
+    saved_bond_t b;
+    portENTER_CRITICAL(&s_sec_mux);
+    const bool mine = s_saved.active && s_saved.conn == conn;
+    if (mine) {
+        b = s_saved;
+        s_saved = {};
+    }
+    portEXIT_CRITICAL(&s_sec_mux);
+    if (!mine || !restore) return;
+
+    int rc = 0;
+    if (b.has_our) rc |= ble_store_write_our_sec(&b.our);
+    if (b.has_peer) rc |= ble_store_write_peer_sec(&b.peer);
+    if (b.has_rpa) rc |= ble_store_write_rpa_rec(&b.rpa);
+    ESP_LOGW(TAG, "Réappairage non abouti : ancienne liaison %s",
+             rc == 0 ? "rendue" : "NON rendue entièrement");
+}
+
+/* Table pleine : le nouvel appareil est refusé, aucun ancien n'est évincé. */
+static int store_status_cb(struct ble_store_status_event *event, void *arg)
+{
+    (void)arg;
+    if (event->event_code == BLE_STORE_EVENT_FULL) {
+        const int type = event->full.obj_type;
+        if (type != BLE_STORE_OBJ_TYPE_OUR_SEC && type != BLE_STORE_OBJ_TYPE_PEER_SEC) {
+            return 0;
+        }
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->full.conn_handle, &desc) == 0 &&
+            peer_is_bonded(&desc.peer_id_addr)) {
+            return 0; /* réappairage d'un appareil connu : sa place est prise */
+        }
+        ESP_LOGW(TAG, "Table des liaisons pleine : appairage refusé "
+                 "(« oublier tous les appareils » à l'écran)");
+    }
+    return BLE_HS_ESTORE_CAP;
+}
+
+/* Liens non appairés et code affiché : bornés dans le temps. */
+static void security_timer_cb(void *arg)
+{
+    (void)arg;
+    uint16_t drop[BLE_LOGIC_MAX_LINKS + 1];
+    int n = 0;
+
+    portENTER_CRITICAL(&s_sec_mux);
+    const int64_t now = now_ms();
+    if (ble_passkey_expired(&s_passkey, now)) {
+        drop[n++] = s_passkey.conn;
+        ble_pairing_failed(&s_window, &s_passkey, s_passkey.conn, now);
+    }
+    const bool open = ble_window_is_open(&s_window, now);
+    for (int i = 0; i < BLE_LOGIC_MAX_LINKS; i++) {
+        const int64_t timeout = ble_unpaired_timeout_ms(&s_links, &s_links.link[i], open,
+                                                        UNPAIRED_TIMEOUT_MS, UNPAIRED_SHORT_MS);
+        if (ble_link_unpaired_expired(&s_links.link[i], &s_passkey, now, timeout)) {
+            drop[n++] = s_links.link[i].conn;
+        }
+    }
+    portEXIT_CRITICAL(&s_sec_mux);
+
+    for (int i = 0; i < n; i++) {
+        ESP_LOGW(TAG, "Lien conn=%d non appairé à temps : déconnexion", drop[i]);
+        drop_link(drop[i]);
+    }
+}
+
+esp_err_t bmu_ble_open_pairing_window(void)
+{
+    if (!s_started.load()) return ESP_ERR_INVALID_STATE;
+    portENTER_CRITICAL(&s_sec_mux);
+    ble_window_open(&s_window, now_ms(), PAIRING_WINDOW_MS);
+    portEXIT_CRITICAL(&s_sec_mux);
+    ESP_LOGW(TAG, "Fenêtre d'appairage ouverte %d s", CONFIG_BMU_BLE_PAIRING_WINDOW_S);
+    return ESP_OK;
+}
+
+void bmu_ble_get_pairing_status(bmu_ble_pairing_status_t *out)
+{
+    if (out == NULL) return;
+    *out = {};
+    if (!s_started.load()) return;
+    portENTER_CRITICAL(&s_sec_mux);
+    const int64_t now = now_ms();
+    out->window_open = ble_window_is_open(&s_window, now);
+    out->window_remaining_s = ble_window_remaining_s(&s_window, now);
+    out->code_visible = s_passkey.active && !ble_passkey_expired(&s_passkey, now);
+    out->code = out->code_visible ? s_passkey.code : 0;
+    out->failures = s_window.failures;
+    out->blocked = ble_window_blocked(&s_window, now);
+    out->refused_other = out->window_open && s_window.refused_other;
+    portEXIT_CRITICAL(&s_sec_mux);
+    out->bonds = bond_count();
+    out->forget = (bmu_ble_forget_state_t)s_forget.load();
+}
+
+static bool forget_all(void)
+{
+    /* La liaison mise de côté ne doit pas revenir à la déconnexion */
+    portENTER_CRITICAL(&s_sec_mux);
+    s_saved = {};
+    ble_window_close(&s_window);
+    portEXIT_CRITICAL(&s_sec_mux);
+
+    ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
+    int n = 0;
+    bool ok = ble_store_util_bonded_peers(peers, &n, CONFIG_BT_NIMBLE_MAX_BONDS) == 0;
+    for (int i = 0; ok && i < n; i++) {
+        const int rc = ble_gap_unpair(&peers[i]); /* coupe aussi le lien */
+        if (rc != 0) ESP_LOGE(TAG, "ble_gap_unpair rc=%d", rc);
+    }
+
+    /* Les liens restants (adresse non résolue) sont coupés aussi */
+    uint16_t conns[BLE_LOGIC_MAX_LINKS];
+    int nc = 0;
+    portENTER_CRITICAL(&s_sec_mux);
+    for (int i = 0; i < BLE_LOGIC_MAX_LINKS; i++) {
+        if (s_links.link[i].used) conns[nc++] = s_links.link[i].conn;
+    }
+    portEXIT_CRITICAL(&s_sec_mux);
+    for (int i = 0; i < nc; i++) drop_link(conns[i]);
+
+    /* Restes et orphelins. Une clé nulle vaut joker pour les clés et les
+     * abonnements ; pour les adresses elle ne retrouve que celles à champ nul,
+     * les autres partant avec leur liaison (ble_gap_unpair). */
+    union ble_store_key any;
+    memset(&any, 0, sizeof(any));
+    static const int TYPES[] = {
+        BLE_STORE_OBJ_TYPE_OUR_SEC, BLE_STORE_OBJ_TYPE_PEER_SEC,
+        BLE_STORE_OBJ_TYPE_CCCD, BLE_STORE_OBJ_TYPE_PEER_ADDR,
+    };
+    for (const int type : TYPES) {
+        const int rc = ble_store_util_delete_all(type, &any);
+        if (rc != 0) {
+            ESP_LOGE(TAG, "Effacement type %d : rc=%d", type, rc);
+            ok = false;
+        }
+    }
+
+    return ok && bond_count() == 0;
+}
+
+static void forget_task(void *arg)
+{
+    (void)arg;
+    const bool ok = forget_all();
+    ESP_LOGW(TAG, "Liaisons effacées : %s", ok ? "OK" : "échec");
+    s_forget.store(ok ? BMU_BLE_FORGET_DONE : BMU_BLE_FORGET_FAILED);
+    vTaskDelete(NULL);
+}
+
+esp_err_t bmu_ble_forget_all_start(void)
+{
+    if (!s_started.load()) return ESP_ERR_INVALID_STATE;
+    if (s_forget.exchange(BMU_BLE_FORGET_RUNNING) == BMU_BLE_FORGET_RUNNING) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xTaskCreate(forget_task, "ble_forget", 4096, NULL, 2, NULL) != pdPASS) {
+        s_forget.store(BMU_BLE_FORGET_FAILED);
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+bool bmu_ble_switch_rate_ok(uint16_t conn_handle, bool on)
+{
+    portENTER_CRITICAL(&s_sec_mux);
+    const bool ok = ble_switch_allowed(ble_link_find(&s_links, conn_handle), on, now_ms(),
+                                       CONFIG_BMU_BLE_SWITCH_MIN_INTERVAL_MS);
+    portEXIT_CRITICAL(&s_sec_mux);
+    return ok;
+}
+
+/* ── Appairage : saisie de code et résultat ──────────────────────── */
+
+static void on_passkey_action(uint16_t conn, uint8_t action)
+{
+    bool accept = false;
+    struct ble_sm_io io = {};
+    io.action = action;
+
+    if (action == BLE_SM_IOACT_DISP) {
+        uint32_t code = 0;
+        while (!ble_passkey_from_random(esp_random(), &code)) { }
+        portENTER_CRITICAL(&s_sec_mux);
+        const int64_t now = now_ms();
+        accept = ble_passkey_may_start(&s_window, &s_passkey, conn, now);
+        if (accept) {
+            ble_passkey_start(&s_passkey, conn, code, now);
+        } else if (ble_window_is_open(&s_window, now)) {
+            s_window.refused_other = true; /* dit à l'écran */
+        }
+        portEXIT_CRITICAL(&s_sec_mux);
+        io.passkey = code;
+    }
+
+    if (!accept) {
+        ESP_LOGW(TAG, "Appairage refusé conn=%d action=%d (fenêtre fermée ou occupée)",
+                 conn, action);
+        drop_link(conn);
+        return;
+    }
+
+    const int rc = ble_sm_inject_io(conn, &io);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_sm_inject_io conn=%d rc=%d", conn, rc);
+        portENTER_CRITICAL(&s_sec_mux);
+        ble_passkey_clear(&s_passkey, conn);
+        portEXIT_CRITICAL(&s_sec_mux);
+        drop_link(conn);
+    }
+}
+
+static void on_encryption_change(uint16_t conn, int status)
+{
+    struct ble_gap_conn_desc desc;
+    const bool found = ble_gap_conn_find(conn, &desc) == 0;
+    const ble_enc_action_t action =
+        ble_enc_action(status, found && desc.sec_state.encrypted,
+                       found && desc.sec_state.authenticated);
+    const bool secured = action == BLE_ENC_ACCEPT;
+
+    portENTER_CRITICAL(&s_sec_mux);
+    ble_link_t *link = ble_link_find(&s_links, conn);
+    if (link) {
+        link->secured = secured;
+        if (action == BLE_ENC_DROP) link->rejected = true;
+    }
+    if (secured) {
+        if (ble_passkey_clear(&s_passkey, conn)) ble_window_close(&s_window);
+    } else {
+        ble_pairing_failed(&s_window, &s_passkey, conn, now_ms());
+    }
+    portEXIT_CRITICAL(&s_sec_mux);
+
+    ESP_LOGI(TAG, "Chiffrement conn=%d status=%d authentifié=%d", conn, status, secured);
+    bond_settle(conn, !secured);
+
+    /* Lien chiffré sans code : coupé, et rien n'est effacé. Rien n'a été
+     * écrit, et l'adresse du lien est celle que le pair a annoncée. */
+    if (action == BLE_ENC_DROP) drop_link(conn);
 }
 
 bmu_protection_ctx_t  *bmu_ble_get_prot(void)   { return s_prot; }
@@ -128,8 +524,31 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
                 bmu_ble_victron_gatt_notify_start();
             }
 
-            /* Demander connexion securisee */
-            ble_gap_security_initiate(event->connect.conn_handle);
+            const uint16_t conn = event->connect.conn_handle;
+            portENTER_CRITICAL(&s_sec_mux);
+            const bool window_open = ble_window_is_open(&s_window, now_ms());
+            const bool tracked = ble_link_add(&s_links, conn, now_ms());
+            portEXIT_CRITICAL(&s_sec_mux);
+            if (!tracked) drop_link(conn);
+
+            struct ble_gap_conn_desc desc;
+            const bool found = tracked && ble_gap_conn_find(conn, &desc) == 0;
+            const bool bonded = found && peer_is_bonded(&desc.peer_id_addr);
+            if (bonded) {
+                portENTER_CRITICAL(&s_sec_mux);
+                ble_link_t *link = ble_link_find(&s_links, conn);
+                if (link) link->bonded = true;
+                portEXIT_CRITICAL(&s_sec_mux);
+                /* Libère sans attendre la procédure de sécurité d'un inconnu */
+                security_timer_cb(NULL);
+            }
+
+            /* Sécurité demandée seulement à un appareil déjà lié, ou fenêtre
+             * ouverte : un inconnu peut lire la télémétrie sans être invité à
+             * s'appairer (il l'est à sa première lecture protégée). */
+            if (found && (window_open || bonded)) {
+                ble_gap_security_initiate(conn);
+            }
 
             /* Reprendre l'advertising si places restantes */
             start_advertising();
@@ -140,6 +559,12 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
+        portENTER_CRITICAL(&s_sec_mux);
+        ble_pairing_failed(&s_window, &s_passkey, event->disconnect.conn.conn_handle,
+                           now_ms());
+        ble_link_remove(&s_links, event->disconnect.conn.conn_handle);
+        portEXIT_CRITICAL(&s_sec_mux);
+        bond_settle(event->disconnect.conn.conn_handle, true);
         s_connected_count.fetch_sub(1);
         ESP_LOGI(TAG, "Client deconnecte (reason=0x%02x, total=%d)",
                  event->disconnect.reason, s_connected_count.load());
@@ -161,31 +586,54 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_ENC_CHANGE:
-        ESP_LOGI(TAG, "Encryption changee: conn_handle=%d status=%d",
-                 event->enc_change.conn_handle, event->enc_change.status);
+        on_encryption_change(event->enc_change.conn_handle, event->enc_change.status);
+        return 0;
+
+    case BLE_GAP_EVENT_PASSKEY_ACTION:
+        on_passkey_action(event->passkey.conn_handle, event->passkey.params.action);
+        return 0;
+
+    case BLE_GAP_EVENT_PARING_COMPLETE: /* orthographe de NimBLE */
+        /* En cas de succès, ENC_CHANGE suit et ferme la fenêtre. */
+        if (event->pairing_complete.status != 0) {
+            portENTER_CRITICAL(&s_sec_mux);
+            ble_pairing_failed(&s_window, &s_passkey, event->pairing_complete.conn_handle,
+                               now_ms());
+            portEXIT_CRITICAL(&s_sec_mux);
+            bond_settle(event->pairing_complete.conn_handle, true);
+            ESP_LOGW(TAG, "Appairage échoué conn=%d status=%d",
+                     event->pairing_complete.conn_handle, event->pairing_complete.status);
+        }
         return 0;
 
     case BLE_GAP_EVENT_REPEAT_PAIRING: {
-        /* Confirmation à l'écran (audit sécu) : écraser un bond existant exige
-         * une autorisation physique préalable sur le BMU. L'opérateur ouvre une
-         * fenêtre via l'écran (bouton « Autoriser réappairage » →
-         * bmu_ble_allow_repair). Hors fenêtre : on REJETTE (IGNORE) et on garde
-         * le bond légitime → un attaquant ne peut plus l'écraser sans accès
-         * physique. */
-        int64_t now_ms = esp_timer_get_time() / 1000;
-        if (now_ms >= s_repair_allowed_until_ms) {
-            ESP_LOGW(TAG, "Re-pairing REJETÉ conn=%d — non autorisé "
-                     "(ouvrir la fenêtre sur l'écran du BMU)",
-                     event->repeat_pairing.conn_handle);
+        /* Remplacer une liaison exige la fenêtre et un appairage à code. La
+         * demande n'est pas encore prouvée : l'ancienne liaison est gardée de
+         * côté et rendue si l'appairage n'aboutit pas. */
+        const uint16_t conn = event->repeat_pairing.conn_handle;
+        struct ble_gap_conn_desc desc;
+        const bool found = ble_gap_conn_find(conn, &desc) == 0;
+
+        ble_repeat_request_t req = {};
+        req.authenticated = event->repeat_pairing.new_authenticated;
+        req.sc = event->repeat_pairing.new_sc;
+        req.bonding = event->repeat_pairing.new_bonding;
+        req.key_size = event->repeat_pairing.new_key_size;
+        req.addr_zero = !found || addr_is_zero(&desc.peer_id_addr);
+        portENTER_CRITICAL(&s_sec_mux);
+        req.window_open = ble_window_is_open(&s_window, now_ms());
+        const ble_link_t *link = ble_link_find(&s_links, conn);
+        req.link_rejected = link == NULL || link->rejected;
+        portEXIT_CRITICAL(&s_sec_mux);
+
+        if (!ble_repeat_pairing_allowed(&req) || !bond_set_aside(conn, &desc.peer_id_addr)) {
+            ESP_LOGW(TAG, "Réappairage refusé conn=%d", conn);
             return BLE_GAP_REPEAT_PAIRING_IGNORE;
         }
-        /* Fenêtre ouverte : autoriser une fois, puis refermer. */
-        s_repair_allowed_until_ms = 0;
-        struct ble_gap_conn_desc desc;
-        ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc);
-        ble_store_util_delete_peer(&desc.peer_id_addr);
-        ESP_LOGW(TAG, "Re-pairing AUTORISÉ (bond écrasé) conn=%d",
-                 event->repeat_pairing.conn_handle);
+        if (ble_store_util_delete_peer(&desc.peer_id_addr) != 0) {
+            bond_settle(conn, true);
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
         return BLE_GAP_REPEAT_PAIRING_RETRY;
     }
 
@@ -265,12 +713,24 @@ esp_err_t bmu_ble_init(bmu_protection_ctx_t *prot,
     /* 2. Configurer le host */
     ble_hs_cfg.reset_cb  = on_reset;
     ble_hs_cfg.sync_cb   = on_sync;
-    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
 
-    /* 3. Security Manager — bonding + Secure Connections */
-    ble_hs_cfg.sm_io_cap        = BLE_SM_IO_CAP_NO_IO;
+    /* Liaisons : relues de NVS (CONFIG_BT_NIMBLE_NVS_PERSIST) */
+    ble_store_config_init();
+    s_store_write = ble_hs_cfg.store_write_cb;
+    s_store_read = ble_hs_cfg.store_read_cb;
+    if (s_store_write == NULL || s_store_read == NULL) {
+        ESP_LOGE(TAG, "Stockage des liaisons absent");
+        return ESP_FAIL;
+    }
+    ble_hs_cfg.store_write_cb = store_write_filtered;
+    ble_hs_cfg.store_status_cb = store_status_cb;
+
+    /* 3. Security Manager : Secure Connections, code affiché (MITM).
+     * L'appairage hérité est désactivé par CONFIG_BT_NIMBLE_SM_LEGACY=n. */
+    ble_hs_cfg.sm_io_cap        = BLE_SM_IO_CAP_DISP_ONLY;
     ble_hs_cfg.sm_bonding       = 1;
-    ble_hs_cfg.sm_sc            = 1;  /* Secure Connections */
+    ble_hs_cfg.sm_mitm          = 1;
+    ble_hs_cfg.sm_sc            = 1;
     ble_hs_cfg.sm_our_key_dist  = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
@@ -316,6 +776,20 @@ esp_err_t bmu_ble_init(bmu_protection_ctx_t *prot,
         ESP_LOGE(TAG, "ble_gatts_add_svcs: rc=%d", rc);
         return ESP_FAIL;
     }
+
+    const esp_timer_create_args_t sec_args = {
+        .callback = security_timer_cb,
+        .arg = NULL,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "ble_sec",
+        .skip_unhandled_events = true,
+    };
+    if (esp_timer_create(&sec_args, &s_sec_timer) != ESP_OK ||
+        esp_timer_start_periodic(s_sec_timer, 1000000) != ESP_OK) {
+        ESP_LOGE(TAG, "Timer de surveillance BLE non démarré : BLE non lancé");
+        return ESP_FAIL;
+    }
+    s_started.store(true);
 
     /* 6. Demarrer le host NimBLE dans une tache FreeRTOS */
     nimble_port_freertos_init(nimble_host_task);

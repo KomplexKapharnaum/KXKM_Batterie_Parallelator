@@ -21,6 +21,42 @@ menu "BMU Bluetooth"
         help
             Nombre max de clients BLE connectes simultanement.
 
+    config BMU_BLE_PAIRING_WINDOW_S
+        int "Pairing window duration (s)"
+        default 60
+        range 10 300
+        depends on BMU_BLE_ENABLED
+        help
+            New pairings are accepted only during this window, opened from the
+            touch screen. It closes after a successful pairing.
+
+    config BMU_BLE_UNPAIRED_TIMEOUT_S
+        int "Disconnect unpaired links after (s)"
+        default 30
+        range 5 600
+        depends on BMU_BLE_ENABLED
+
+    config BMU_BLE_UNPAIRED_SHORT_S
+        int "Unpaired timeout while a paired device is connected (s)"
+        default 5
+        range 1 60
+        depends on BMU_BLE_ENABLED
+        help
+            Applies when the pairing window is closed. The NimBLE host runs one
+            security procedure at a time.
+
+    config BMU_BLE_RINT_MIN_INTERVAL_S
+        int "Minimum interval between R_int requests over BLE (s)"
+        default 10
+        range 1 3600
+        depends on BMU_BLE_ENABLED
+
+    config BMU_BLE_SWITCH_MIN_INTERVAL_MS
+        int "Minimum interval between ON commands per link (ms)"
+        default 1000
+        range 100 60000
+        depends on BMU_BLE_ENABLED
+
     config BMU_BLE_SOH_ENABLED
         bool "Enable BLE SOH characteristic"
         default y

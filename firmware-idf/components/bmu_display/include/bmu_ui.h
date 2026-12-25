@@ -120,7 +120,7 @@ void bmu_ui_soh_update(bmu_ui_ctx_t *ctx);
 
 /* ── Config screen ───────────────────────────────────────────────── */
 
-void bmu_ui_config_create(lv_obj_t *parent);
+void bmu_ui_config_create(lv_obj_t *parent, bmu_ui_ctx_t *ctx);
 void bmu_ui_config_update(void);
 
 #ifdef __cplusplus

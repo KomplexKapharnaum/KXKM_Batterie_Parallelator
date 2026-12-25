@@ -13,7 +13,7 @@ COMP_INC  = -I../components/bmu_types/include
 
 TESTS = test_protection test_ble_victron test_config_labels test_vedirect_parser test_i2c_bitbang \
         test_ble_soh test_health_score test_rint test_snapshot test_victron_gatt test_victron_scan \
-        test_overcurrent
+        test_overcurrent test_security
 BINS  = $(addprefix $(BUILD)/,$(TESTS))
 
 .PHONY: all clean download_unity run
@@ -40,6 +40,13 @@ $(BUILD)/test_ble_soh: test_ble_soh/main/test_ble_soh.cpp download_unity
 	@mkdir -p $(BUILD)
 	@printf 'extern "C" void app_main(void);\nextern "C" void setUp(void) {}\nextern "C" void tearDown(void) {}\nint main(void) { app_main(); return 0; }\n' > $(BUILD)/test_ble_soh_main.cpp
 	$(CXX) $(CXXFLAGS) $(UNITY_INC) -o $@ test_ble_soh/main/test_ble_soh.cpp $(BUILD)/test_ble_soh_main.cpp $(UNITY_SRC)
+
+# test_security : compile les règles de production BLE et écran (en-têtes purs)
+$(BUILD)/test_security: test_security/main/test_security.cpp ../components/bmu_ble/include/bmu_ble_logic.h \
+		../components/bmu_display/include/bmu_ui_logic.h ../components/bmu_types/include/bmu_types.h download_unity
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(UNITY_INC) $(COMP_INC) -I../components/bmu_ble/include \
+		-I../components/bmu_display/include -o $@ $< $(UNITY_SRC)
 
 # test_overcurrent : compile les vrais composants INA237 + protection sur hôte.
 # Les CONFIG_BMU_* viennent des défauts du Kconfig réel de bmu_config.

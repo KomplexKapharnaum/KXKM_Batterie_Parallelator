@@ -1,6 +1,6 @@
 # ESP-IDF Host Tests
 
-Unity tests run on the host (Linux/macOS), no hardware. 12 suites.
+Unity tests run on the host (Linux/macOS), no hardware. 13 suites.
 
 ## Running
 
@@ -12,7 +12,8 @@ make build/test_overcurrent # build one suite
 
 ## Suites
 
-Only `test_overcurrent` compiles production sources. It builds `bmu_i2c`,
+`test_security` compiles the production headers `bmu_ble_logic.h` and
+`bmu_ui_logic.h`. `test_overcurrent` builds `bmu_i2c`,
 `bmu_climate`, `bmu_rint` (`bmu_rint.cpp`), `bmu_ina237`, `bmu_tca9535`,
 `bmu_battery_manager`, `bmu_i2c_hotplug`, `bmu_protection_store` and
 `bmu_protection` against the stubs in `test_overcurrent/stubs/`.
@@ -24,6 +25,7 @@ the test file: they do not detect a regression in the component.
 | Suite | Subject |
 |-------|---------|
 | `test_overcurrent` | protection, drivers, hotplug, R_int (real sources) |
+| `test_security` | BLE pairing rules, screen state/action rules (real headers) |
 | `test_protection` | V/I/imbalance/lock state machine (copy) |
 | `test_rint` | R_int computation and JSON formatting (copy) |
 | `test_snapshot` | snapshot structure |
@@ -36,7 +38,8 @@ the test file: they do not detect a regression in the component.
 | `test_config_labels` | battery labels (copy) |
 | `test_i2c_bitbang` | bit-bang I2C (copy) |
 
-Not covered: `bmu_soh`, `bmu_ble`, `bmu_display`, `bmu_config`, `bmu_storage`.
+Not covered: `bmu_soh`, `bmu_ble` and `bmu_display` (apart from their rule
+headers), `bmu_config`, `bmu_storage`.
 
 ## Anti-Patterns
 

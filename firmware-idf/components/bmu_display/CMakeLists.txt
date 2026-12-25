@@ -7,6 +7,7 @@ idf_component_register(
          "bmu_ui_alerts.cpp"
          "bmu_ui_config.cpp"
          "bmu_ui_debug.cpp"
+         "bmu_ui_security.cpp"
     INCLUDE_DIRS "include"
     REQUIRES esp-box-3 esp_timer bmu_types
     PRIV_REQUIRES bmu_protection bmu_config

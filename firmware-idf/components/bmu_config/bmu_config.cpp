@@ -21,19 +21,11 @@ static const char *TAG = "CFG";
 /* ── NVS namespace et cles ─────────────────────────────────────────── */
 #define NVS_NS          "bmu"
 #define NVS_KEY_NAME    "dev_name"
-#define NVS_KEY_VMIN    "v_min"
-#define NVS_KEY_VMAX    "v_max"
-#define NVS_KEY_IMAX    "i_max"
-#define NVS_KEY_VDIFF   "v_diff"
 #define NVS_KEY_VIC_KEY    "vrm_ble_key"
 #define NVS_KEY_VIC_EN     "vrm_ble_en"
 
 /* ── Cache statique ────────────────────────────────────────────────── */
 static char     s_device_name[BMU_CONFIG_NAME_MAX];
-static uint16_t s_v_min;
-static uint16_t s_v_max;
-static uint16_t s_i_max;
-static uint16_t s_v_diff;
 static bool     s_loaded = false;
 static char     s_victron_ble_key[BMU_CONFIG_BLE_KEY_MAX];
 static bool     s_victron_ble_enabled = false;
@@ -147,11 +139,6 @@ esp_err_t bmu_config_load(void)
      * source remplit le buffer → over-read ultérieur sur %s/strlen. */
     strncpy(s_device_name, CONFIG_BMU_DEVICE_NAME, sizeof(s_device_name) - 1);
     s_device_name[sizeof(s_device_name) - 1] = '\0';
-    s_v_min  = (uint16_t)CONFIG_BMU_MIN_VOLTAGE_MV;
-    s_v_max  = (uint16_t)CONFIG_BMU_MAX_VOLTAGE_MV;
-    s_i_max  = (uint16_t)CONFIG_BMU_MAX_CURRENT_MA;
-    s_v_diff = (uint16_t)CONFIG_BMU_VOLTAGE_DIFF_MV;
-
     /* BLE Victron defaults */
     strncpy(s_victron_ble_key, CONFIG_BMU_VICTRON_BLE_KEY, sizeof(s_victron_ble_key) - 1);
     s_victron_ble_key[sizeof(s_victron_ble_key) - 1] = '\0';
@@ -164,10 +151,6 @@ esp_err_t bmu_config_load(void)
     esp_err_t ret = nvs_open(NVS_NS, NVS_READONLY, &h);
     if (ret == ESP_OK) {
         load_str(h, NVS_KEY_NAME, s_device_name, sizeof(s_device_name), CONFIG_BMU_DEVICE_NAME);
-        s_v_min  = load_u16(h, NVS_KEY_VMIN,  (uint16_t)CONFIG_BMU_MIN_VOLTAGE_MV);
-        s_v_max  = load_u16(h, NVS_KEY_VMAX,  (uint16_t)CONFIG_BMU_MAX_VOLTAGE_MV);
-        s_i_max  = load_u16(h, NVS_KEY_IMAX,  (uint16_t)CONFIG_BMU_MAX_CURRENT_MA);
-        s_v_diff = load_u16(h, NVS_KEY_VDIFF, (uint16_t)CONFIG_BMU_VOLTAGE_DIFF_MV);
         load_str(h, NVS_KEY_VIC_KEY, s_victron_ble_key, sizeof(s_victron_ble_key), CONFIG_BMU_VICTRON_BLE_KEY);
         s_victron_ble_enabled = load_u16(h, NVS_KEY_VIC_EN, 1) != 0;
         nvs_close(h);
@@ -189,8 +172,8 @@ void bmu_config_log(void)
     if (s_loaded) {
         ESP_LOGI(TAG, "Config: device='%s'", s_device_name);
         ESP_LOGI(TAG, "Config: V_min=%umV V_max=%umV I_max=%umA V_diff=%umV",
-                 (unsigned)s_v_min, (unsigned)s_v_max,
-                 (unsigned)s_i_max, (unsigned)s_v_diff);
+                 (unsigned)BMU_MIN_VOLTAGE_MV, (unsigned)BMU_MAX_VOLTAGE_MV,
+                 (unsigned)BMU_MAX_CURRENT_MA, (unsigned)BMU_VOLTAGE_DIFF_MV);
     } else {
         /* Fallback pre-load : affiche les defauts Kconfig */
         ESP_LOGI(TAG, "Config (Kconfig): V_min=%dmV V_max=%dmV I_max=%dmA",
@@ -232,44 +215,13 @@ const char *bmu_config_get_device_name(void)
 
 /* ── API publique : thresholds ─────────────────────────────────────── */
 
-esp_err_t bmu_config_set_thresholds(uint16_t min_mv, uint16_t max_mv,
-                                     uint16_t max_ma, uint16_t diff_mv)
-{
-    /* Validation basique — ne pas permettre des valeurs absurdes */
-    if (min_mv >= max_mv) {
-        ESP_LOGW(TAG, "Thresholds invalides: min_mv(%u) >= max_mv(%u)",
-                 (unsigned)min_mv, (unsigned)max_mv);
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (max_ma == 0) {
-        ESP_LOGW(TAG, "Thresholds invalides: max_ma == 0");
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    esp_err_t ret;
-    ret = save_u16(NVS_KEY_VMIN, min_mv);  if (ret != ESP_OK) return ret;
-    ret = save_u16(NVS_KEY_VMAX, max_mv);  if (ret != ESP_OK) return ret;
-    ret = save_u16(NVS_KEY_IMAX, max_ma);  if (ret != ESP_OK) return ret;
-    ret = save_u16(NVS_KEY_VDIFF, diff_mv); if (ret != ESP_OK) return ret;
-
-    s_v_min  = min_mv;
-    s_v_max  = max_mv;
-    s_i_max  = max_ma;
-    s_v_diff = diff_mv;
-
-    ESP_LOGI(TAG, "Thresholds → V_min=%u V_max=%u I_max=%u V_diff=%u",
-             (unsigned)s_v_min, (unsigned)s_v_max,
-             (unsigned)s_i_max, (unsigned)s_v_diff);
-    return ESP_OK;
-}
-
 void bmu_config_get_thresholds(uint16_t *min_mv, uint16_t *max_mv,
                                 uint16_t *max_ma, uint16_t *diff_mv)
 {
-    if (min_mv)  *min_mv  = s_v_min;
-    if (max_mv)  *max_mv  = s_v_max;
-    if (max_ma)  *max_ma  = s_i_max;
-    if (diff_mv) *diff_mv = s_v_diff;
+    if (min_mv)  *min_mv  = (uint16_t)BMU_MIN_VOLTAGE_MV;
+    if (max_mv)  *max_mv  = (uint16_t)BMU_MAX_VOLTAGE_MV;
+    if (max_ma)  *max_ma  = (uint16_t)BMU_MAX_CURRENT_MA;
+    if (diff_mv) *diff_mv = (uint16_t)BMU_VOLTAGE_DIFF_MV;
 }
 
 /* ── API: BLE Victron ─────────────────────────────────────────────── */

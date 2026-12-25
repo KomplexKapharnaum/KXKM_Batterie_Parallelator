@@ -42,7 +42,7 @@ depend on a `CONFIG_` value.
 
 - Battery service (0x0001): 0x0010-0x002F (batteries), 0x0038-0x003B (R_int, SOH, balancer state kept for the iOS app, there is no balancer)
 - System service (0x0002): 0x0020-0x0026 (firmware, heap, uptime, IP (neutral), topology, solar, Victron scan)
-- Control service (0x0003): 0x0030-0x0038 (commands, WRITE_ENC for mutations; 0x0034, 0x0035, 0x0037 are neutralised)
+- Control service (0x0003): 0x0030-0x0038 (commands, authenticated write for mutations; 0x0034, 0x0035, 0x0037 are neutralised)
 
 Pattern: packed struct, UUID, read/write callback, entry in `s_X_chr_defs[]`,
 notification from the service timer.

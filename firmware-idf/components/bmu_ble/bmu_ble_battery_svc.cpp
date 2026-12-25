@@ -10,6 +10,7 @@
 #if CONFIG_BMU_BLE_ENABLED
 
 #include "bmu_ble_internal.h"
+#include "bmu_ble_logic.h"
 #include "bmu_protection.h"
 #include "bmu_battery_manager.h"
 #include "bmu_ina237.h"
@@ -335,12 +336,21 @@ static int rint_trigger_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     if (cmd != BMU_RINT_ALL && cmd >= BMU_MAX_BATTERIES) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
+    /* Une mesure ouvre des voies : intervalle minimal, tous liens confondus */
+    static ble_interval_t s_rint_gate = {};
+    const int64_t now = esp_timer_get_time() / 1000;
+    if (!ble_interval_elapsed(&s_rint_gate, now,
+                              CONFIG_BMU_BLE_RINT_MIN_INTERVAL_S * 1000LL)) {
+        ESP_LOGW(TAG, "R_int ignorée : demandes trop rapprochées");
+        return BLE_ATT_ERR_UNLIKELY;
+    }
     /* Mise en file : la mesure dure plus de 10 s, hors de la tâche NimBLE */
     esp_err_t rc = bmu_rint_request(cmd);
     if (rc != ESP_OK) {
         ESP_LOGW(TAG, "rint_request[%d] rc=%d", cmd, rc);
         return BLE_ATT_ERR_UNLIKELY;
     }
+    ble_interval_mark(&s_rint_gate, now);
 
     return 0;
 }
@@ -410,10 +420,12 @@ const struct ble_gatt_svc_def *bmu_ble_battery_svc_defs(void)
         s_bat_chr_defs[rint_base].uuid       = &s_rint_trigger_uuid.u;
         s_bat_chr_defs[rint_base].access_cb  = rint_trigger_access_cb;
         s_bat_chr_defs[rint_base].arg        = NULL;
-        /* WRITE_ENC obligatoire : ce write déclenche une action physique
-         * (mesure R_int = commutation batterie). Pairing+bonding requis,
-         * comme toutes les caractéristiques de contrôle (audit C3). */
-        s_bat_chr_defs[rint_base].flags      = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC;
+        /* Lien authentifié obligatoire : ce write déclenche une action
+         * physique (mesure R_int = commutation batterie), comme toutes les
+         * caractéristiques de contrôle (audit C3). */
+        s_bat_chr_defs[rint_base].flags      = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC |
+                                               BLE_GATT_CHR_F_WRITE_AUTHEN;
+        s_bat_chr_defs[rint_base].min_key_size = 16;
         s_bat_chr_defs[rint_base].val_handle = NULL;
 
         s_bat_chr_defs[rint_base + 1].uuid       = &s_rint_result_uuid.u;

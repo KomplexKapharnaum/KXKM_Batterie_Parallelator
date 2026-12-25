@@ -23,7 +23,7 @@ the local `sdkconfig` after changing it.
 protection latches (ERROR, LOCKED, operator OFF, fleet overload): the firmware
 sees a first boot and closes the batteries again after the reconnect delay.
 Only when the firmware itself erases a corrupted NVS does it keep every
-channel open, until the store is reset over BLE (no screen entry yet).
+channel open, until the store is reset (screen or paired BLE).
 
 ## Boot sequence (`main/main.cpp`)
 
@@ -73,10 +73,57 @@ partitions of `partitions.csv` are no longer used; the table is unchanged.
 
 ## BLE
 
-Pairing is currently "Just Works" (no passkey). The WiFi (0x0034, 0x0035),
-MQTT (0x0037) and IP (0x0023) characteristics stay in the GATT table so the
-handles do not move: reads return a neutral value, writes are refused with
-"write not permitted".
+- Pairing: LE Secure Connections with a random 6-digit code shown on the BMU
+  screen. New pairings are accepted only during the window opened from the
+  screen (`CONFIG_BMU_BLE_PAIRING_WINDOW_S`, 60 s). Three failed codes close it.
+  `CONFIG_BT_NIMBLE_SM_LEGACY` and a missing `NVS_PERSIST` stop the build.
+- A link encrypted without a code is disconnected. Nothing is ever erased on
+  its behalf: its address is whatever the peer announced.
+- Store writes are filtered by type: keys need code + SC + 16 bytes; CCCD and
+  peer address need an existing bond; a full CCCD table is not an error. A full
+  bond table refuses the new device (no eviction).
+- Re-pairing a known address needs the window and a code-based request. The old
+  bond is set aside and restored if the pairing does not complete (its CCCDs
+  are lost; a power cut in between loses the bond).
+- Every writable characteristic requires an authenticated link and a 16-byte
+  key. All reads are open, battery labels and device name included.
+- ON commands: one per `CONFIG_BMU_BLE_SWITCH_MIN_INTERVAL_MS` per link; OFF is
+  never limited. R_int requests: one per `CONFIG_BMU_BLE_RINT_MIN_INTERVAL_S`
+  overall.
+- 0x0031 cannot acknowledge an ERROR or a fleet overload (screen only). Action 0
+  also reintegrates a channel set aside after failed closings.
+- Threshold writes (0x0032) are refused: thresholds are compile-time.
+- The WiFi (0x0034, 0x0035), MQTT (0x0037) and IP (0x0023) characteristics
+  stay in the GATT table so the handles do not move: reads return a neutral
+  value, writes are refused with "write not permitted".
+- Pure rules live in `bmu_ble/include/bmu_ble_logic.h` (host suite
+  `test_security`).
+
+### Known limits
+
+- The NimBLE host runs a single security procedure (`BLE_SM_MAX_PROCS` = 1) and
+  reports no event when a pairing starts. A stranger who starts one and stays
+  silent blocks encryption for every other link, OFF included, until it is
+  disconnected: `CONFIG_BMU_BLE_UNPAIRED_TIMEOUT_S` (30 s), or
+  `CONFIG_BMU_BLE_UNPAIRED_SHORT_S` (5 s) when the window is closed and a
+  paired device is recognised. He can reconnect and start again. The touch
+  screen is not affected.
+- A stranger reconnecting in a loop can occupy the three connections.
+- The ON rate limit is per link.
+
+## Screen
+
+- Alert banner over every tab: fleet overload, latch store lost, lost board
+  awaiting confirmation, pairing in progress, pairing closed or refused. The
+  pairing code is drawn over everything.
+- Commands are posted without waiting; the result, refusal included, is shown at
+  a following refresh. "Forget all devices" runs in its own task.
+- Channel detail: state, cause, and one action when relevant (Acquitter,
+  Deverrouiller, Reintegrer), confirmed, with the refusal shown.
+- Config tab, "SECURITE" section: acknowledge fleet overload, unlock all, reset
+  latch store, confirm removed board, pair a device, forget all devices.
+- Screen/channel rules: `bmu_display/include/bmu_ui_logic.h`. Labels have no
+  accents (built-in LVGL font).
 
 ## Safety
 

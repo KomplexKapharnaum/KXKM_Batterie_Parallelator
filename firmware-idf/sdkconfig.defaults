@@ -44,3 +44,15 @@ CONFIG_SPIRAM_MEMTEST=n
 
 # Tick 1 ms : les attentes courtes (pdMS_TO_TICKS(1..5)) ne tombent pas à 0
 CONFIG_FREERTOS_HZ=1000
+
+# BLE : appairage par code (Secure Connections seul, liaisons en NVS)
+CONFIG_BT_NIMBLE_SM_LEGACY=n
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+# Abonnements mémorisés : 30 notifiables utiles à l'application (16 voies, SOH,
+# équilibrage, mémoire libre, solaire, statut, WiFi, 7 Victron, Service Changed)
+# x 3 liaisons. Au-delà, l'abonnement vit sans être mémorisé. Les 46 de la
+# table pèseraient trop sur la NVS de 24 Ko, partagée avec les verrous.
+CONFIG_BT_NIMBLE_MAX_CCCDS=90
+# Code d'appairage affiché en grand
+CONFIG_LV_FONT_MONTSERRAT_32=y

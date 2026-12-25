@@ -1,8 +1,9 @@
 /**
  * @file bmu_ble_control_svc.cpp
- * @brief Service GATT Control — switch, reset, config (WRITE + pairing requis).
+ * @brief Service GATT Control — switch, reset, config (WRITE + appairage requis).
  *
- * Toutes les ecritures necessitent un lien chiffre (BLE_GATT_CHR_F_WRITE_ENC).
+ * Toutes les ecritures necessitent un lien authentifie (appairage par code,
+ * BLE_GATT_CHR_F_WRITE_AUTHEN) et une cle de 16 octets.
  * UUIDs : Service 0x0003, Chars 0x0030..0x0038.
  */
 #include "sdkconfig.h"
@@ -10,13 +11,12 @@
 #if CONFIG_BMU_BLE_ENABLED
 
 #include "bmu_ble_internal.h"
+#include "bmu_ble_logic.h"
 #include "bmu_protection.h"
 #include "bmu_config.h"
 
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "nvs_flash.h"
-#include "nvs.h"
 #include "host/ble_hs.h"
 #include "host/ble_gatt.h"
 #include "os/os_mbuf.h"
@@ -206,6 +206,13 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
             return 0;
         }
 
+        if (!bmu_ble_switch_rate_ok(conn_handle, on_off != 0)) {
+            ESP_LOGW(TAG, "Switch bat[%d] ignoré : commandes trop rapprochées", battery_idx);
+            s_last_status.result = 3;
+            notify_status();
+            return 0;
+        }
+
         /* Exécutée par la tâche de protection */
         uint32_t ticket = 0;
         esp_err_t ret = bmu_protection_post(prot, CMD_WEB_SWITCH, battery_idx,
@@ -232,9 +239,6 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         /* [voie] : remise à zéro de la voie (lève LOCKED, jamais ERROR).
          * [voie, action] : 1 = lever tous les LOCKED, 2 = carte de la voie
          * retirée, 3 = réinitialiser les verrous perdus. */
-        static const bmu_cmd_type_t ACTIONS[] = {
-            CMD_RESET, CMD_UNLOCK_ALL, CMD_CONFIRM_BOARD_REMOVED, CMD_RESET_STORE,
-        };
         if (read_write_payload(ctxt, buf, sizeof(buf), &len) != 0 || len < 1 || len > 2) {
             ESP_LOGW(TAG, "Reset: payload invalide (len=%d)", len);
             return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
@@ -246,15 +250,15 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         s_last_status.battery_idx = battery_idx;
 
         const bool per_channel = action == 0 || action == 2;
-        if (action >= sizeof(ACTIONS) / sizeof(ACTIONS[0]) ||
-            (per_channel && battery_idx >= nb_ina)) {
+        bmu_cmd_type_t cmd = CMD_RESET;
+        if (!ble_reset_action(action, &cmd) || (per_channel && battery_idx >= nb_ina)) {
             ESP_LOGW(TAG, "Reset: index %d ou action %d invalide", battery_idx, action);
             s_last_status.result = 1;
             notify_status();
             return 0;
         }
 
-        esp_err_t ret = bmu_protection_request(prot, ACTIONS[action], battery_idx,
+        esp_err_t ret = bmu_protection_request(prot, cmd, battery_idx,
                                                false, CTRL_CMD_TIMEOUT_MS);
         s_last_status.result = (ret == ESP_OK) ? 0 : (ret == ESP_ERR_NOT_ALLOWED) ? 2 : 3;
         ESP_LOGI(TAG, "Reset action %d bat[%d] -> %s", action, battery_idx,
@@ -263,54 +267,12 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         return 0;
     }
 
-    case CTRL_CHR_CONFIG: {
-        if (read_write_payload(ctxt, buf, sizeof(buf), &len) != 0 || len != 8) {
-            ESP_LOGW(TAG, "Config: payload invalide (len=%d)", len);
-            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-        }
-
-        /* Extraire 4 uint16_t little-endian */
-        uint16_t min_mv  = (uint16_t)(buf[0] | (buf[1] << 8));
-        uint16_t max_mv  = (uint16_t)(buf[2] | (buf[3] << 8));
-        uint16_t max_ma  = (uint16_t)(buf[4] | (buf[5] << 8));
-        uint16_t diff_mv = (uint16_t)(buf[6] | (buf[7] << 8));
-
-        s_last_status.last_cmd = 2;
-        s_last_status.battery_idx = 0xFF;
-
-        /* Validation des plages */
-        if (min_mv < 20000 || min_mv > 30000 ||
-            max_mv < 25000 || max_mv > 35000 ||
-            max_ma < 1000  || max_ma > 50000 ||
-            diff_mv < 100  || diff_mv > 5000) {
-            ESP_LOGW(TAG, "Config: valeurs hors plage min=%u max=%u maxI=%u diff=%u",
-                     min_mv, max_mv, max_ma, diff_mv);
-            s_last_status.result = 3; /* error */
-            notify_status();
-            return 0;
-        }
-
-        /* Sauvegarder dans NVS */
-        nvs_handle_t nvs;
-        esp_err_t ret = nvs_open("bmu_config", NVS_READWRITE, &nvs);
-        if (ret == ESP_OK) {
-            nvs_set_u16(nvs, "min_mv", min_mv);
-            nvs_set_u16(nvs, "max_mv", max_mv);
-            nvs_set_u16(nvs, "max_ma", max_ma);
-            nvs_set_u16(nvs, "diff_mv", diff_mv);
-            nvs_commit(nvs);
-            nvs_close(nvs);
-
-            ESP_LOGI(TAG, "Config sauvegardee NVS: min=%u max=%u maxI=%u diff=%u mV/mA",
-                     min_mv, max_mv, max_ma, diff_mv);
-            s_last_status.result = 0;
-        } else {
-            ESP_LOGE(TAG, "NVS open failed: %s", esp_err_to_name(ret));
-            s_last_status.result = 3;
-        }
+    case CTRL_CHR_CONFIG:
+        /* Les seuils sont fixés à la compilation : rien n'est enregistré. */
+        ESP_LOGW(TAG, "Config: seuils fixés à la compilation, écriture refusée");
+        s_last_status = { 2, 0xFF, 3 };
         notify_status();
-        return 0;
-    }
+        return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
 
     case CTRL_CHR_WIFI_CONFIG:
     case CTRL_CHR_MQTT_CONFIG:
@@ -375,13 +337,18 @@ static int control_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
 }
 
 /* ── Definition du service GATT Control ──────────────────────────── */
+/* Écriture : lien authentifié. Les lectures restent libres, comme la
+ * télémétrie : l'application iOS lit tout à la découverte. */
+#define CTRL_F_WRITE \
+    (BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_WRITE_AUTHEN)
+
 static struct ble_gatt_chr_def s_ctrl_chr_defs[] = {
     {
         .uuid       = &s_switch_chr_uuid.u,
         .access_cb  = control_chr_access_cb,
         .arg        = (void *)(intptr_t)CTRL_CHR_SWITCH,
         .descriptors = nullptr,
-        .flags      = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC,
+        .flags      = CTRL_F_WRITE,
         .min_key_size = 16,
         .val_handle = nullptr,
         .cpfd = nullptr,
@@ -391,7 +358,7 @@ static struct ble_gatt_chr_def s_ctrl_chr_defs[] = {
         .access_cb  = control_chr_access_cb,
         .arg        = (void *)(intptr_t)CTRL_CHR_RESET,
         .descriptors = nullptr,
-        .flags      = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC,
+        .flags      = CTRL_F_WRITE,
         .min_key_size = 16,
         .val_handle = nullptr,
         .cpfd = nullptr,
@@ -401,7 +368,7 @@ static struct ble_gatt_chr_def s_ctrl_chr_defs[] = {
         .access_cb  = control_chr_access_cb,
         .arg        = (void *)(intptr_t)CTRL_CHR_CONFIG,
         .descriptors = nullptr,
-        .flags      = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC,
+        .flags      = CTRL_F_WRITE,
         .min_key_size = 16,
         .val_handle = nullptr,
         .cpfd = nullptr,
@@ -422,7 +389,7 @@ static struct ble_gatt_chr_def s_ctrl_chr_defs[] = {
         .access_cb  = control_chr_access_cb,
         .arg        = (void *)(intptr_t)CTRL_CHR_WIFI_CONFIG,
         .descriptors = nullptr,
-        .flags      = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC,
+        .flags      = CTRL_F_WRITE,
         .min_key_size = 16,
         .val_handle = nullptr,
         .cpfd = nullptr,
@@ -444,7 +411,7 @@ static struct ble_gatt_chr_def s_ctrl_chr_defs[] = {
         .access_cb  = control_chr_access_cb,
         .arg        = (void *)(intptr_t)CTRL_CHR_BAT_LABEL,
         .descriptors = nullptr,
-        .flags      = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC,
+        .flags      = BLE_GATT_CHR_F_READ | CTRL_F_WRITE,
         .min_key_size = 16,
         .val_handle = &s_bat_label_val_handle,
         .cpfd = nullptr,
@@ -455,7 +422,7 @@ static struct ble_gatt_chr_def s_ctrl_chr_defs[] = {
         .access_cb  = control_chr_access_cb,
         .arg        = (void *)(intptr_t)CTRL_CHR_MQTT_CONFIG,
         .descriptors = nullptr,
-        .flags      = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC,
+        .flags      = BLE_GATT_CHR_F_READ | CTRL_F_WRITE,
         .min_key_size = 16,
         .val_handle = nullptr,
         .cpfd = nullptr,
@@ -466,7 +433,7 @@ static struct ble_gatt_chr_def s_ctrl_chr_defs[] = {
         .access_cb  = control_chr_access_cb,
         .arg        = (void *)(intptr_t)CTRL_CHR_DEV_NAME,
         .descriptors = nullptr,
-        .flags      = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC,
+        .flags      = BLE_GATT_CHR_F_READ | CTRL_F_WRITE,
         .min_key_size = 16,
         .val_handle = nullptr,
         .cpfd = nullptr,

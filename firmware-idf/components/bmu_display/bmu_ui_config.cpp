@@ -1,6 +1,6 @@
 #include "bmu_ui.h"
+#include "bmu_ui_security.h"
 #include "bmu_config.h"
-#include "bmu_ble.h"
 #include "bsp/esp-bsp.h"
 #include "esp_log.h"
 #include <cstdio>
@@ -9,17 +9,6 @@
 static const char *TAG = "UI_CFG";
 
 static lv_obj_t *s_name_ta = NULL;
-
-/* Valeurs seuils — modifiées par les steppers */
-static uint16_t s_v_min  = 24000;
-static uint16_t s_v_max  = 30000;
-static uint16_t s_i_max  = 10000;
-static uint16_t s_v_diff = 1000;
-
-static lv_obj_t *s_vmin_lbl  = NULL;
-static lv_obj_t *s_vmax_lbl  = NULL;
-static lv_obj_t *s_imax_lbl  = NULL;
-static lv_obj_t *s_vdiff_lbl = NULL;
 
 static lv_obj_t *s_ble_sw       = NULL;
 static lv_obj_t *s_bright_slider = NULL;
@@ -31,91 +20,6 @@ static lv_obj_t *s_vic_sw = NULL;
 static int s_label_edit_idx = 0;
 static lv_obj_t *s_label_idx_lbl = NULL;
 static lv_obj_t *s_label_ta = NULL;
-
-/* ------------------------------------------------------------------ */
-/* Stepper                                                             */
-/* ------------------------------------------------------------------ */
-
-typedef struct {
-    uint16_t   *value;
-    uint16_t    min_val;
-    uint16_t    max_val;
-    uint16_t    step;
-    lv_obj_t  **label;
-    const char *fmt; /* used when display_as_volts == false */
-    bool        display_as_volts;
-} stepper_ctx_t;
-
-static stepper_ctx_t s_steppers[4]; /* v_min, v_max, i_max, v_diff */
-
-static void stepper_update_label(stepper_ctx_t *sc)
-{
-    char buf[24];
-    if (sc->display_as_volts) {
-        snprintf(buf, sizeof(buf), "%.2fV", *sc->value / 1000.0f);
-    } else {
-        snprintf(buf, sizeof(buf), sc->fmt, *sc->value);
-    }
-    lv_label_set_text(*sc->label, buf);
-}
-
-static void stepper_minus_cb(lv_event_t *e)
-{
-    stepper_ctx_t *sc = (stepper_ctx_t *)lv_event_get_user_data(e);
-    if (*sc->value > sc->min_val) *sc->value -= sc->step;
-    stepper_update_label(sc);
-}
-
-static void stepper_plus_cb(lv_event_t *e)
-{
-    stepper_ctx_t *sc = (stepper_ctx_t *)lv_event_get_user_data(e);
-    if (*sc->value < sc->max_val) *sc->value += sc->step;
-    stepper_update_label(sc);
-}
-
-static void create_stepper(lv_obj_t *parent, const char *label_text,
-                            stepper_ctx_t *sc)
-{
-    lv_obj_t *row = lv_obj_create(parent);
-    lv_obj_set_size(row, lv_pct(100), 28);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(row, 0, 0);
-    lv_obj_set_style_pad_all(row, 0, 0);
-    lv_obj_set_style_pad_column(row, 4, 0);
-
-    /* Libellé gauche */
-    lv_obj_t *lbl = lv_label_create(row);
-    lv_label_set_text(lbl, label_text);
-    lv_obj_set_style_text_color(lbl, UI_COLOR_TEXT_SEC, 0);
-    lv_obj_set_width(lbl, 55);
-
-    /* Bouton moins */
-    lv_obj_t *btn_minus = lv_button_create(row);
-    lv_obj_set_size(btn_minus, 28, 22);
-    lv_obj_set_style_bg_color(btn_minus, UI_COLOR_CARD_ALT, 0);
-    lv_obj_t *ml = lv_label_create(btn_minus);
-    lv_label_set_text(ml, LV_SYMBOL_MINUS);
-    lv_obj_center(ml);
-    lv_obj_add_event_cb(btn_minus, stepper_minus_cb, LV_EVENT_CLICKED, sc);
-
-    /* Libellé valeur */
-    *sc->label = lv_label_create(row);
-    lv_obj_set_style_text_color(*sc->label, UI_COLOR_TEXT, 0);
-    lv_obj_set_width(*sc->label, 80);
-    lv_obj_set_style_text_align(*sc->label, LV_TEXT_ALIGN_CENTER, 0);
-    stepper_update_label(sc);
-
-    /* Bouton plus */
-    lv_obj_t *btn_plus = lv_button_create(row);
-    lv_obj_set_size(btn_plus, 28, 22);
-    lv_obj_set_style_bg_color(btn_plus, UI_COLOR_CARD_ALT, 0);
-    lv_obj_t *pl = lv_label_create(btn_plus);
-    lv_label_set_text(pl, LV_SYMBOL_PLUS);
-    lv_obj_center(pl);
-    lv_obj_add_event_cb(btn_plus, stepper_plus_cb, LV_EVENT_CLICKED, sc);
-}
 
 /* ------------------------------------------------------------------ */
 /* Helpers section / textarea                                          */
@@ -150,7 +54,7 @@ static lv_obj_t *create_textarea(lv_obj_t *parent, const char *initial_text,
 /* API publique                                                        */
 /* ------------------------------------------------------------------ */
 
-void bmu_ui_config_create(lv_obj_t *parent)
+void bmu_ui_config_create(lv_obj_t *parent, bmu_ui_ctx_t *ctx)
 {
     lv_obj_set_style_bg_color(parent, UI_COLOR_BG, 0);
 
@@ -165,6 +69,9 @@ void bmu_ui_config_create(lv_obj_t *parent)
     lv_obj_set_style_border_width(cont, 0, 0);
     lv_obj_add_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
 
+    /* --- Section : Securite (verrous, appairage BLE) --- */
+    bmu_ui_security_create(cont, ctx);
+
     /* --- Section : Nom appareil --- */
     section_label(cont, "NOM APPAREIL");
     s_name_ta = create_textarea(cont, bmu_config_get_device_name(), 31);
@@ -172,19 +79,14 @@ void bmu_ui_config_create(lv_obj_t *parent)
     /* --- Section : WiFi (retiré du firmware) --- */
     section_label(cont, "WIFI : non disponible");
 
-    /* --- Section : Seuils protection --- */
-    section_label(cont, "SEUILS PROTECTION");
-    bmu_config_get_thresholds(&s_v_min, &s_v_max, &s_i_max, &s_v_diff);
-
-    s_steppers[0] = {&s_v_min,  20000, 30000,  500, &s_vmin_lbl,  "%u mV", true};
-    s_steppers[1] = {&s_v_max,  25000, 35000,  500, &s_vmax_lbl,  "%u mV", true};
-    s_steppers[2] = {&s_i_max,   1000, 50000, 1000, &s_imax_lbl,  "%u mA", false};
-    s_steppers[3] = {&s_v_diff,   100,  5000,  100, &s_vdiff_lbl, "%u mV", true};
-
-    create_stepper(cont, "V min",  &s_steppers[0]);
-    create_stepper(cont, "V max",  &s_steppers[1]);
-    create_stepper(cont, "I max",  &s_steppers[2]);
-    create_stepper(cont, "V diff", &s_steppers[3]);
+    /* --- Section : Seuils protection (lecture seule) --- */
+    section_label(cont, "SEUILS : fixe a la compilation");
+    uint16_t v_min = 0, v_max = 0, i_max = 0, v_diff = 0;
+    bmu_config_get_thresholds(&v_min, &v_max, &i_max, &v_diff);
+    lv_obj_t *thr = lv_label_create(cont);
+    lv_label_set_text_fmt(thr, "V min %u mV   V max %u mV\nI max %u mA   V diff %u mV",
+                          v_min, v_max, i_max, v_diff);
+    lv_obj_set_style_text_color(thr, UI_COLOR_TEXT_SEC, 0);
 
     /* --- Section : MQTT (retiré du firmware) --- */
     section_label(cont, "MQTT : non disponible");
@@ -209,22 +111,6 @@ void bmu_ui_config_create(lv_obj_t *parent)
     lv_obj_add_state(s_ble_sw, LV_STATE_CHECKED);
 #endif
     lv_obj_add_state(s_ble_sw, LV_STATE_DISABLED);
-
-    /* Bouton : ouvrir une fenêtre de réappairage BLE (audit sécu).
-     * Hors fenêtre, un appareil appairé ne peut pas écraser son bond.
-     * L'opérateur tape ici juste avant de réappairer depuis le téléphone. */
-    lv_obj_t *repair_btn = lv_btn_create(cont);
-    lv_obj_set_width(repair_btn, lv_pct(100));
-    lv_obj_set_style_bg_color(repair_btn, UI_COLOR_SOLAR, 0);
-    lv_obj_t *rb_lbl = lv_label_create(repair_btn);
-    lv_label_set_text(rb_lbl, LV_SYMBOL_BLUETOOTH " Autoriser reappairage 30s");
-    lv_obj_center(rb_lbl);
-    lv_obj_add_event_cb(repair_btn, [](lv_event_t *e) {
-        lv_obj_t *btn = (lv_obj_t *)lv_event_get_target(e);
-        bmu_ble_allow_repair(30000);
-        lv_obj_t *lbl = lv_obj_get_child(btn, 0);
-        if (lbl) lv_label_set_text(lbl, LV_SYMBOL_OK " Fenetre ouverte 30s");
-    }, LV_EVENT_CLICKED, NULL);
 
     /* Ligne luminosité */
     lv_obj_t *br_row = lv_obj_create(cont);
@@ -353,7 +239,6 @@ void bmu_ui_config_create(lv_obj_t *parent)
         if (lbl_txt && lbl_txt[0] != '\0') bmu_config_set_battery_label(s_label_edit_idx, lbl_txt);
         bmu_config_save_battery_labels();
         bmu_config_set_device_name(lv_textarea_get_text(s_name_ta));
-        bmu_config_set_thresholds(s_v_min, s_v_max, s_i_max, s_v_diff);
         bmu_config_set_victron_ble_key(lv_textarea_get_text(s_vic_key_ta));
         bmu_config_set_victron_ble_enabled(lv_obj_has_state(s_vic_sw, LV_STATE_CHECKED));
         ESP_LOGI("UI_CFG", "Config sauvegardee dans NVS");

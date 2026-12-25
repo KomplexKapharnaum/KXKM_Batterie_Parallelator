@@ -41,11 +41,9 @@ void bmu_config_log(void);
 esp_err_t   bmu_config_set_device_name(const char *name);
 const char *bmu_config_get_device_name(void);
 
-/* ── Protection thresholds (runtime override des defauts Kconfig) ── */
-esp_err_t bmu_config_set_thresholds(uint16_t min_mv, uint16_t max_mv,
-                                     uint16_t max_ma, uint16_t diff_mv);
-void      bmu_config_get_thresholds(uint16_t *min_mv, uint16_t *max_mv,
-                                     uint16_t *max_ma, uint16_t *diff_mv);
+/* ── Seuils de protection : fixés à la compilation, lecture seule ──── */
+void bmu_config_get_thresholds(uint16_t *min_mv, uint16_t *max_mv,
+                                uint16_t *max_ma, uint16_t *diff_mv);
 
 /* ── BLE Victron settings ─────────────────────────────────────────── */
 #define BMU_CONFIG_BLE_KEY_MAX  33  /* 32 hex chars + NUL */

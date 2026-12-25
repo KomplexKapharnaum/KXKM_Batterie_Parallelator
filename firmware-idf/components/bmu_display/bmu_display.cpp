@@ -12,6 +12,7 @@
 #include "bmu_vedirect.h"
 #include "bmu_climate.h"
 #include "bmu_ina237.h"
+#include "bmu_ui_security.h"
 
 #include "bsp/esp-bsp.h"
 #include "esp_log.h"
@@ -128,6 +129,7 @@ static void display_periodic_cb(void *arg)
         bmu_ui_system_update(&s_ui_ctx);
         /* alerts update on demand only */
         bmu_ui_config_update();
+        bmu_ui_banner_update(&s_ui_ctx);
 
         if (s_update_req) {
             s_update_req = false;
@@ -228,7 +230,9 @@ esp_err_t bmu_display_init(bmu_display_ctx_t *ctx)
     bmu_ui_soh_create(tab_soh, &s_ui_ctx);
     bmu_ui_system_create(tab_sys, &s_ui_ctx);
     bmu_ui_alerts_create(tab_alerts);
-    bmu_ui_config_create(tab_config);
+    /* Securite en tête de l'onglet Config */
+    bmu_ui_config_create(tab_config, &s_ui_ctx);
+    bmu_ui_banner_create();
 
     s_ui_ready = true;
     bsp_display_unlock();

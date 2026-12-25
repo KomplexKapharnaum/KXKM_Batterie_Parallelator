@@ -19,6 +19,9 @@ bmu_protection_ctx_t    *bmu_ble_get_prot(void);
 bmu_battery_manager_t   *bmu_ble_get_mgr(void);
 uint8_t                  bmu_ble_get_nb_ina(void);
 
+/** Limite de débit des commutations de ce lien (un ON par intervalle). */
+bool bmu_ble_switch_rate_ok(uint16_t conn_handle, bool on);
+
 /* ── UUID base personnalise KXKM-BMU ─────────────────────────────── */
 /* 4b584b4d-xxxx-4b4d-424d-55424c450000
  * Octets en little-endian pour NimBLE ble_uuid128_t                  */
