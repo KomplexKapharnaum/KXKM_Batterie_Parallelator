@@ -13,7 +13,7 @@ COMP_INC  = -I../components/bmu_types/include
 
 TESTS = test_protection test_ble_victron test_config_labels test_vedirect_parser test_i2c_bitbang \
         test_ble_soh test_health_score test_rint test_snapshot test_victron_gatt test_victron_scan \
-        test_overcurrent test_security
+        test_overcurrent test_security test_soh_features
 BINS  = $(addprefix $(BUILD)/,$(TESTS))
 
 .PHONY: all clean download_unity run
@@ -47,6 +47,13 @@ $(BUILD)/test_security: test_security/main/test_security.cpp ../components/bmu_b
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(UNITY_INC) $(COMP_INC) -I../components/bmu_ble/include \
 		-I../components/bmu_display/include -o $@ $< $(UNITY_SRC)
+
+# test_soh_features : entrées du modèle SOH de production contre la référence
+# produite par scripts/ml (test_soh_features/gen_soh_reference.py).
+$(BUILD)/test_soh_features: test_soh_features/main/test_soh_features.cpp test_soh_features/main/soh_reference.h \
+		../components/bmu_soh/include/bmu_soh_window.h download_unity
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) $(UNITY_INC) -I../components/bmu_soh/include -o $@ $< $(UNITY_SRC)
 
 # test_overcurrent : compile les vrais composants INA237 + protection sur hôte.
 # Les CONFIG_BMU_* viennent des défauts du Kconfig réel de bmu_config.

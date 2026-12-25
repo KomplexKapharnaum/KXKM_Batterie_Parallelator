@@ -1949,29 +1949,31 @@ void test_u_rint_measure_stays_valid_when_the_group_takes_over(void)
 /* 6. Fenêtre SOH : 60 s (scripts/ml, --window 60). */
 void test_u_soh_window_restarts_after_sixty_seconds(void)
 {
-    bmu_soh_accum_t a;
-    bmu_soh_window_reset(&a);
-    float dv = 0, di = 0;
-    TEST_ASSERT_FALSE(bmu_soh_window_push(&a, 27.0f, 1.0f, 0, &dv, &di));
-    for (int k = 1; k < 6; k++) {
-        TEST_ASSERT_TRUE(bmu_soh_window_push(&a, 27.0f, 1.0f, k * 10000, &dv, &di));
+    static bmu_soh_window_t w;
+    bmu_soh_window_reset(&w);
+    for (int k = 0; k < 60; k++) {
+        const bmu_soh_sample_t s = {k * 1000, 27.0f, 1.0f, 0.0f, 0.0f};
+        TEST_ASSERT_FALSE(bmu_soh_window_elapsed(&w, s.t_ms));
+        TEST_ASSERT_TRUE(bmu_soh_window_push(&w, &s));
     }
-    TEST_ASSERT_EQUAL(6, a.n);
-    TEST_ASSERT_FALSE(bmu_soh_window_push(&a, 26.0f, 2.0f, 60000, &dv, &di));
-    TEST_ASSERT_EQUAL(1, a.n);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 26.0f, a.v_min);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 26.0f, a.v_max);
+    TEST_ASSERT_EQUAL(60, w.n);
+    /* Demi-période de marge : 59,9 s ouvre la fenêtre suivante. */
+    TEST_ASSERT_TRUE(bmu_soh_window_elapsed(&w, 59900));
+    TEST_ASSERT_TRUE(bmu_soh_window_elapsed(&w, 60000));
+    bmu_soh_window_reset(&w);
+    TEST_ASSERT_FALSE(bmu_soh_window_elapsed(&w, 60000));
 }
 
 void test_u_soh_first_variation_is_between_two_samples(void)
 {
-    bmu_soh_accum_t a;
-    bmu_soh_window_reset(&a);
-    float dv = 99, di = 99;
-    bmu_soh_window_push(&a, 27.0f, 3.0f, 0, &dv, &di);
-    TEST_ASSERT_TRUE(bmu_soh_window_push(&a, 26.9f, 3.5f, 10000, &dv, &di));
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, -0.1f, dv);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.5f, di);
+    const bmu_soh_sample_t s[2] = {{0, 27.0f, 3.0f, 0.0f, 0.0f},
+                                   {2000, 26.9f, 3.5f, 0.001f, 0.0f}};
+    float f[BMU_SOH_NUM_FEATURES];
+    TEST_ASSERT_TRUE(bmu_soh_features(s, 2, f));
+    /* Par seconde, pas un simple écart. */
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -0.05f, f[4]);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.25f, f[5]);
+    TEST_ASSERT_FALSE(bmu_soh_features(s, 1, f));
 }
 
 static void run_logic_tests(void)

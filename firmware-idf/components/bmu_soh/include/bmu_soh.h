@@ -16,23 +16,25 @@ extern "C" {
 esp_err_t bmu_soh_init(void);
 
 /**
- * @brief Run SOH inference for one battery channel.
+ * @brief Take one sample for a battery channel; run the inference when its
+ *        60 s window closes.
  *
- * Reads V, I, Ah from battery_manager/protection, builds the 13-feature
- * vector, normalises, runs TFLite INT8 inference.
+ * Uses the measurements cached by the protection task and the Ah counters of
+ * the battery manager (no I2C access). Must be called once per
+ * CONFIG_BMU_SOH_SAMPLE_PERIOD_MS, from a single task.
  *
  * @param mgr   Battery manager (for Ah, INA devices)
- * @param prot  Protection context (for cached voltages)
+ * @param prot  Protection context (for cached V and I)
  * @param idx   Battery channel index (0..nb_ina-1)
- * @return SOH value 0.0-1.0, or -1.0 on error
+ * @return SOH 0.0-1.0 of the last complete window, or -1.0 if not available
  */
 float bmu_soh_predict(bmu_battery_manager_t *mgr,
                       bmu_protection_ctx_t *prot,
                       int idx);
 
 /**
- * @brief Run SOH inference for all batteries, store in internal cache.
- * Yields between channels. Called by the SOH task.
+ * @brief One sampling step for all batteries. Yields after each inference.
+ *        Called by the SOH task.
  */
 void bmu_soh_update_all(bmu_battery_manager_t *mgr,
                         bmu_protection_ctx_t *prot,
@@ -40,7 +42,7 @@ void bmu_soh_update_all(bmu_battery_manager_t *mgr,
 
 /**
  * @brief Start the low-priority task that calls update_all every
- *        CONFIG_BMU_SOH_UPDATE_INTERVAL_S. Call after bmu_soh_init().
+ *        CONFIG_BMU_SOH_SAMPLE_PERIOD_MS. Call after bmu_soh_init().
  *        mgr and prot must stay valid for the life of the firmware.
  */
 esp_err_t bmu_soh_start_task(bmu_battery_manager_t *mgr,
@@ -48,7 +50,7 @@ esp_err_t bmu_soh_start_task(bmu_battery_manager_t *mgr,
 
 /**
  * @brief Get cached SOH value for a battery (from last update_all).
- * @return SOH 0.0-1.0, or -1.0 if not yet computed
+ * @return SOH 0.0-1.0, or -1.0 if not available
  */
 float bmu_soh_get_cached(int idx);
 

@@ -3,16 +3,15 @@
  * @brief FPNN SOH prediction via TFLite Micro (INT8 quantized).
  *
  * Model: 13 features -> polynomial expansion (degree 2) -> FC(104,64) -> ReLU -> FC(64,1) -> Sigmoid
- * Trained on 11887 samples, MAPE 2.44% (float32), ~18% (INT8).
+ * Inputs: bmu_soh_window.h, one inference per battery per 60 s window.
+ * Model quality on real batteries is not verified.
  */
 
+#include "sdkconfig.h"
 #include "bmu_soh.h"
 #include "bmu_soh_window.h"
 #include "esp_timer.h"
-#include "bmu_ina237.h"
-#if CONFIG_BMU_RINT_ENABLED
-#include "bmu_rint.h"
-#endif
+#include "esp_heap_caps.h"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -21,7 +20,6 @@
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 
-#include <cmath>
 #include <cstring>
 
 static const char *TAG = "SOH";
@@ -34,21 +32,6 @@ static const char *TAG = "SOH";
 extern const uint8_t model_start[] asm("_binary_fpnn_soh_int8_tflite_start");
 extern const uint8_t model_end[]   asm("_binary_fpnn_soh_int8_tflite_end");
 
-/* ── Normalisation constants (from training checkpoint) ───────────── */
-
-#define NUM_FEATURES 13
-
-/* Updated 2026-04-08 from fpnn_soh.pt checkpoint (450K samples, 3 devices) */
-static const float FEAT_MEANS[NUM_FEATURES] = {
-    27.3286f, 0.3091f, 0.0820f, 0.4863f, -0.0699f, 0.0025f,
-    0.1654f, 0.2979f, 27.0195f, 27.6376f, 0.9870f, 59.7926f, 0.5576f
-};
-
-static const float FEAT_STDS[NUM_FEATURES] = {
-    1.5719f, 0.6584f, 0.8626f, 1.4825f, 0.5787f, 0.6206f,
-    6.2368f, 5.2352f, 1.6740f, 1.7339f, 1.8827f, 21.1871f, 1.5358f
-};
-
 /* ── TFLite Micro state ───────────────────────────────────────────── */
 
 static constexpr int kArenaSize = CONFIG_BMU_SOH_ARENA_KB * 1024;
@@ -60,19 +43,21 @@ static bool s_ready = false;
 
 static float s_soh_cache[BMU_MAX_BATTERIES];
 
-/* ── Feature accumulation state (per battery) : bmu_soh_window.h ──── */
+/* ── Feature window (per battery) : bmu_soh_window.h ──────────────── */
 
-static bmu_soh_accum_t s_accum[BMU_MAX_BATTERIES];
+static bmu_soh_window_t *s_win = nullptr;   /* BMU_MAX_BATTERIES fenêtres */
+static uint8_t s_missing[BMU_MAX_BATTERIES];
 
 static TaskHandle_t s_task = NULL;
 static bmu_battery_manager_t *s_mgr = NULL;
 static bmu_protection_ctx_t  *s_prot = NULL;
 
-/* Voie vide : ni historique ni résultat ne passent à la batterie suivante. */
+/* Voie vide ou trop de mesures manquantes : ni historique ni résultat. */
 static void reset_channel(int idx)
 {
     s_soh_cache[idx] = -1.0f;
-    bmu_soh_window_reset(&s_accum[idx]);
+    s_missing[idx] = 0;
+    bmu_soh_window_reset(&s_win[idx]);
 }
 
 /* ── Init ─────────────────────────────────────────────────────────── */
@@ -80,6 +65,13 @@ static void reset_channel(int idx)
 esp_err_t bmu_soh_init(void)
 {
     if (s_ready) return ESP_OK;
+
+    if (!s_win) {
+        const size_t size = BMU_MAX_BATTERIES * sizeof(bmu_soh_window_t);
+        s_win = (bmu_soh_window_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+        if (!s_win) s_win = (bmu_soh_window_t *)heap_caps_malloc(size, MALLOC_CAP_8BIT);
+        if (!s_win) return ESP_ERR_NO_MEM;
+    }
 
     for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
         reset_channel(i);
@@ -119,92 +111,27 @@ esp_err_t bmu_soh_init(void)
     return ESP_OK;
 }
 
-/* ── Single-battery inference ─────────────────────────────────────── */
+/* ── Inference ────────────────────────────────────────────────────── */
 
-float bmu_soh_predict(bmu_battery_manager_t *mgr,
-                      bmu_protection_ctx_t *prot,
-                      int idx)
+static float infer(const float normed[BMU_SOH_NUM_FEATURES])
 {
-    if (!s_ready || !mgr || !prot || idx < 0 || idx >= mgr->nb_ina)
-        return -1.0f;
-
-    /* ── Collect raw features from existing APIs ── */
-    if (!mgr->ina_devices[idx].ready) {
-        reset_channel(idx);
-        return -1.0f;
-    }
-    /* Une lecture en échec n'est pas 0 A : l'échantillon est abandonné. */
-    float i_a = 0.0f;
-    if (bmu_ina237_read_current(&mgr->ina_devices[idx], &i_a) != ESP_OK) {
-        return -1.0f;
-    }
-    float v_mv = bmu_protection_get_voltage(prot, idx);
-    if (v_mv <= 1000.0f) return -1.0f; /* pas de tension connue */
-    float ah_d = bmu_battery_manager_get_ah_discharge(mgr, idx);
-    float ah_c = bmu_battery_manager_get_ah_charge(mgr, idx);
-
-    /* Update accumulator */
-    bmu_soh_accum_t *a = &s_accum[idx];
-    float v = v_mv / 1000.0f;  /* Convert mV -> V for model */
-    float dv = 0.0f, di = 0.0f;
-    if (!bmu_soh_window_push(a, v, i_a, esp_timer_get_time() / 1000, &dv, &di)) {
-        return -1.0f; /* deux échantillons au moins dans la fenêtre */
-    }
-
-    float n = (float)a->n;
-    float v_mean = a->v_sum / n;
-    float v_std  = sqrtf(fmaxf(0.0f, a->v_sq_sum / n - v_mean * v_mean));
-    float i_mean = a->i_sum / n;
-    float i_std  = sqrtf(fmaxf(0.0f, a->i_sq_sum / n - i_mean * i_mean));
-    float dv_dt  = dv;
-    float di_dt  = di;
-
-    /* Resistance interne : priorité à la mesure rint cachée, fallback dV/dI */
-    float r_int;
-#if CONFIG_BMU_RINT_ENABLED
-    bmu_rint_result_t rint_cached = bmu_rint_get_cached(idx);
-    if (rint_cached.valid) {
-        r_int = rint_cached.r_total_mohm / 1000.0f;  /* mΩ → Ω */
-    } else {
-        r_int = (fabsf(di_dt) > 0.001f) ? fabsf(dv_dt / di_dt) : 0.05f;
-    }
-#else
-    r_int = (fabsf(di_dt) > 0.001f) ? fabsf(dv_dt / di_dt) : 0.05f;
-#endif
-
-    /* Build 13-feature vector (same order as training) */
-    float features[NUM_FEATURES] = {
-        v_mean, v_std, i_mean, i_std, dv_dt, di_dt,
-        ah_d, ah_c, a->v_min, a->v_max, a->i_max,
-        n, r_int
-    };
-
-    /* Normalise */
-    float normed[NUM_FEATURES];
-    for (int f = 0; f < NUM_FEATURES; f++) {
-        float std = FEAT_STDS[f];
-        if (std < 1e-6f) std = 1.0f;
-        normed[f] = (features[f] - FEAT_MEANS[f]) / std;
-    }
-
-    /* ── Run TFLite inference ── */
     TfLiteTensor *input = s_interpreter->input(0);
     if (input->type == kTfLiteInt8) {
         const float scale = input->params.scale;
         const int zp = input->params.zero_point;
         int8_t *data = input->data.int8;
-        for (int f = 0; f < NUM_FEATURES; f++) {
+        for (int f = 0; f < BMU_SOH_NUM_FEATURES; f++) {
             int32_t q = (int32_t)(normed[f] / scale) + zp;
             if (q < -128) q = -128;
             if (q > 127) q = 127;
             data[f] = (int8_t)q;
         }
     } else {
-        memcpy(input->data.f, normed, NUM_FEATURES * sizeof(float));
+        memcpy(input->data.f, normed, BMU_SOH_NUM_FEATURES * sizeof(float));
     }
 
     if (s_interpreter->Invoke() != kTfLiteOk) {
-        ESP_LOGW(TAG, "Invoke failed for battery %d", idx);
+        ESP_LOGW(TAG, "Invoke failed");
         return -1.0f;
     }
 
@@ -224,20 +151,89 @@ float bmu_soh_predict(bmu_battery_manager_t *mgr,
     return soh;
 }
 
+/* ── Sampling ─────────────────────────────────────────────────────── */
+
+/* Dernière mesure de la tâche de protection (200 ms) et compteurs Ah de la
+ * tâche Ah : aucune lecture I2C supplémentaire. Faux si la mesure manque. */
+static bool take_sample(bmu_battery_manager_t *mgr, bmu_protection_ctx_t *prot,
+                        int idx, bmu_soh_sample_t *s)
+{
+    /* Une lecture en échec n'est pas 0 A : meas_ok tombe à faux. */
+    if (!prot->meas_ok[idx]) return false;
+    const float v_mv = bmu_protection_get_voltage(prot, idx);
+    if (v_mv <= 1000.0f) return false; /* pas de tension connue */
+
+    s->t_ms = esp_timer_get_time() / 1000;
+    s->v_v  = v_mv / 1000.0f;
+    s->i_a  = bmu_protection_get_current(prot, idx);
+    /* Lus sous le mutex ici : les accesseurs rendent 0 s'il est occupé. */
+    if (xSemaphoreTake(mgr->mutex, pdMS_TO_TICKS(20)) != pdTRUE) return false;
+    s->ah_d = mgr->ah_discharge[idx];
+    s->ah_c = mgr->ah_charge[idx];
+    xSemaphoreGive(mgr->mutex);
+    return true;
+}
+
+/* Un pas d'échantillonnage d'une voie. Le cache ne change qu'à la fin d'une
+ * fenêtre (résultat ou -1), ou quand la voie est perdue. Vrai si une
+ * inférence a tourné. */
+static bool step_channel(bmu_battery_manager_t *mgr, bmu_protection_ctx_t *prot, int idx)
+{
+    if (!mgr->ina_devices[idx].ready) {
+        reset_channel(idx);
+        return false;
+    }
+    bmu_soh_sample_t sample;
+    if (!take_sample(mgr, prot, idx, &sample)) {
+        if (s_missing[idx] < BMU_SOH_MAX_MISSING) s_missing[idx]++;
+        else reset_channel(idx);
+        return false;
+    }
+    s_missing[idx] = 0;
+
+    bool inferred = false;
+    bmu_soh_window_t *w = &s_win[idx];
+    if (bmu_soh_window_elapsed(w, sample.t_ms)) {
+        /* Fenêtres disjointes, comme à l'apprentissage */
+        float normed[BMU_SOH_NUM_FEATURES];
+        float soh = -1.0f;
+        if (bmu_soh_window_inputs(w, normed)) {
+            soh = infer(normed);
+            inferred = true;
+        }
+        s_soh_cache[idx] = soh;
+        bmu_soh_window_reset(w);
+    }
+    bmu_soh_window_push(w, &sample);
+    return inferred;
+}
+
+float bmu_soh_predict(bmu_battery_manager_t *mgr,
+                      bmu_protection_ctx_t *prot,
+                      int idx)
+{
+    if (!s_ready || !mgr || !prot || idx < 0 || idx >= mgr->nb_ina ||
+        idx >= BMU_MAX_BATTERIES)
+        return -1.0f;
+    step_channel(mgr, prot, idx);
+    return s_soh_cache[idx];
+}
+
 /* ── Batch update ─────────────────────────────────────────────────── */
 
 void bmu_soh_update_all(bmu_battery_manager_t *mgr,
                         bmu_protection_ctx_t *prot,
                         int nb_ina)
 {
-    for (int i = 0; i < nb_ina && i < BMU_MAX_BATTERIES; i++) {
-        float soh = bmu_soh_predict(mgr, prot, i);
-        if (soh >= 0.0f) {
-            s_soh_cache[i] = soh;
+    if (!s_ready || !mgr || !prot) return;
+    for (int i = 0; i < BMU_MAX_BATTERIES; i++) {
+        if (i >= nb_ina) {
+            reset_channel(i);
+        } else if (step_channel(mgr, prot, i)) {
+            /* Durée d'une inférence non mesurée : la tâche idle (surveillée
+             * par le chien de garde) tourne entre deux inférences. */
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
-        /* Durée d'une inférence non mesurée : la tâche idle (surveillée par
-         * le chien de garde) tourne entre deux voies. */
-        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
@@ -247,8 +243,14 @@ static void soh_task(void *pv)
 {
     (void)pv;
     bool stack_logged = false;
+    TickType_t last_wake = xTaskGetTickCount();
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(CONFIG_BMU_SOH_UPDATE_INTERVAL_S * 1000));
+        /* En retard : repartir de maintenant plutôt que rattraper en rafale
+         * des échantillons sans intervalle de temps. */
+        if (xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(BMU_SOH_SAMPLE_MS)) == pdFALSE) {
+            last_wake = xTaskGetTickCount();
+            vTaskDelay(1);
+        }
         const int nb = s_mgr->nb_ina; /* suit le hotplug */
         bmu_soh_update_all(s_mgr, s_prot, nb);
 
@@ -283,6 +285,6 @@ esp_err_t bmu_soh_start_task(bmu_battery_manager_t *mgr,
 
 float bmu_soh_get_cached(int idx)
 {
-    if (idx < 0 || idx >= BMU_MAX_BATTERIES) return -1.0f;
+    if (!s_ready || idx < 0 || idx >= BMU_MAX_BATTERIES) return -1.0f;
     return s_soh_cache[idx];
 }

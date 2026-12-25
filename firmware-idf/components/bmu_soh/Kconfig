@@ -7,11 +7,14 @@ menu "BMU SOH Prediction"
             Runs FPNN INT8 model on-device for battery State of Health estimation.
             Requires ~16 KB arena in SRAM. Disable to save memory if SOH is not needed.
 
-    config BMU_SOH_UPDATE_INTERVAL_S
-        int "SOH update interval (seconds)"
-        default 10
-        range 5 300
+    config BMU_SOH_SAMPLE_PERIOD_MS
+        int "SOH input sampling period (ms)"
+        default 1000
+        range 1000 10000
         depends on BMU_SOH_ENABLED
+        help
+            The model was trained on 60 s windows of about 60 samples. A
+            period that cannot fill a window (above 1111 ms) stops the build.
 
     config BMU_SOH_TASK_STACK
         int "SOH task stack size (bytes)"

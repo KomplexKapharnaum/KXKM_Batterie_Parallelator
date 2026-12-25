@@ -47,7 +47,7 @@ channel open, until the store is reset (screen or paired BLE).
 | `hotplug` | 3 | 3072 | 10 s | `CONFIG_BMU_I2C_HOTPLUG_*` |
 | `rint` | 2 | 4096 | on request | R_int measurement |
 | `Ah_all` | 1 | 4096 | 1 s | Ah integration |
-| `soh` | 1 | 6144 | 10 s | TFLite inference; stack not measured on target |
+| `soh` | 1 | 6144 | 1 s | SOH sampling, inference per 60 s window; stack not measured on target |
 
 Display refresh and BLE notifications run from `esp_timer` callbacks; LVGL
 and NimBLE have their own tasks. The task watchdog (15 s) panics and reboots.
@@ -64,6 +64,29 @@ and NimBLE have their own tasks. The task watchdog (15 s) panics and reboots.
 - There is no balancer. R_int is measured on demand only (screen or BLE).
 - Screen, BLE and R_int never drive a MOSFET: they go through
   `bmu_protection_request()`.
+
+## SOH estimate (`bmu_soh`)
+
+Advisory only: it never drives the protection.
+
+- Inputs (`bmu_soh/include/bmu_soh_window.h`): the 13 values of
+  `scripts/ml/extract_features.py` + `adapt_features.py`, in the
+  `FEATURE_COLS` order of `train_fpnn.py`, over disjoint 60 s windows sampled
+  every `CONFIG_BMU_SOH_SAMPLE_PERIOD_MS` (1 s). V and I come from the
+  protection cache, Ah from the battery manager: no extra I2C traffic.
+- Not available (-1; screen `---%`, BLE `soh_pct` 0 with confidence 0) until a
+  window is complete (54 samples or more) and every input is defined. As in
+  training, a window without a current step above 0.1 A has no `R_internal`
+  and gives no estimate: a battery at rest or under constant load shows none.
+  A missing sensor, more than 6 missed samples in a row or an Ah counter going
+  back also give -1. The R_int measurement of `bmu_rint` is not a model input.
+- Verified: parity of the inputs with the scripts (host suite
+  `test_soh_features`). Not verified: the quality of the model on real
+  batteries, the origin of the embedded `.tflite` and of its normalisation
+  constants (no checkpoint in the repository), inference duration and stack.
+- The training target of `train_fpnn.py` (`--soh-mode capacity`) is
+  `1 - ah_cons / max(ah_cons)`, computed from one of the inputs: it is not a
+  measured state of health.
 
 ## Storage
 
