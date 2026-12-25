@@ -43,6 +43,11 @@
 #error "CONFIG_BT_NIMBLE_NVS_PERSIST doit être activé (sdkconfig à régénérer)"
 #endif
 
+/* Défini pour tout le build par firmware-idf/CMakeLists.txt */
+static_assert(MYNEWT_VAL(BLE_SM_MAX_PROCS) >= CONFIG_BT_NIMBLE_MAX_CONNECTIONS &&
+              MYNEWT_VAL(BLE_SM_MAX_PROCS) >= CONFIG_BMU_BLE_MAX_CONNECTIONS,
+              "une procédure de sécurité par connexion attendue");
+
 /* Déclarée par aucun en-tête public (cf. exemple bleprph de l'IDF). */
 extern "C" void ble_store_config_init(void);
 
@@ -71,17 +76,20 @@ static std::atomic<bool>    s_started{false};
 static esp_timer_handle_t   s_sec_timer = NULL;
 static ble_store_write_fn  *s_store_write = NULL;
 static ble_store_read_fn   *s_store_read = NULL;
+static ble_store_delete_fn *s_store_delete = NULL;
 static std::atomic<int>     s_forget{BMU_BLE_FORGET_IDLE};
 
 /* Liaison retirée pour un réappairage, rendue s'il n'aboutit pas. */
 typedef struct {
-    bool     active;
     bool     has_our, has_peer, has_rpa;
-    uint16_t conn;
+    ble_addr_t addr;
     struct ble_store_value_sec our, peer;
     struct ble_store_value_rpa_rec rpa;
 } saved_bond_t;
 static saved_bond_t s_saved = {};
+static ble_aside_t  s_aside = {};
+
+static bool forgetting(void) { return s_forget.load() == BMU_BLE_FORGET_RUNNING; }
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 
@@ -156,6 +164,10 @@ static int store_write_filtered(int obj_type, const union ble_store_value *val)
         r.kind = BLE_REC_OTHER;
         break;
     }
+    r.forgetting = forgetting();
+    portENTER_CRITICAL(&s_sec_mux);
+    r.link_rejected = ble_any_rejected(&s_links);
+    portEXIT_CRITICAL(&s_sec_mux);
     if (addr != NULL) {
         r.addr_zero = addr_is_zero(addr);
         if (r.kind != BLE_REC_KEY && !r.addr_zero) r.peer_bonded = bonded_in_store(addr);
@@ -166,6 +178,14 @@ static int store_write_filtered(int obj_type, const union ble_store_value *val)
     case BLE_STORE_REFUSE: return BLE_HS_EREJECT;
     default:               break;
     }
+    if (r.kind == BLE_REC_KEY) {
+        /* La pile n'écrit pas en NVS une entrée remplacée (nombre inchangé) :
+         * l'ancienne est supprimée d'abord. */
+        union ble_store_key old = {};
+        old.sec.peer_addr = *addr;
+        const int del = s_store_delete(obj_type, &old);
+        if (del != 0 && del != BLE_HS_ENOENT) return del;
+    }
     const int rc = s_store_write(obj_type, val);
     /* Table des abonnements pleine : non mémorisé, l'abonnement reste valable.
      * Ne pas passer par le rappel de statut : rendre 0 y ferait réessayer
@@ -174,47 +194,98 @@ static int store_write_filtered(int obj_type, const union ble_store_value *val)
     return rc;
 }
 
+/* Suppressions du stockage (règles : ble_delete_verdict). */
+static int store_delete_filtered(int obj_type, const union ble_store_key *key)
+{
+    ble_record_kind_t kind = BLE_REC_OTHER;
+    bool single_cccd = false;
+    if (obj_type == BLE_STORE_OBJ_TYPE_CCCD) {
+        kind = BLE_REC_CCCD;
+        single_cccd = !addr_is_zero(&key->cccd.peer_addr) && key->cccd.chr_val_handle != 0 &&
+                      key->cccd.idx == 0;
+    } else if (obj_type == BLE_STORE_OBJ_TYPE_PEER_ADDR) {
+        kind = BLE_REC_PEER_ADDR;
+    }
+    portENTER_CRITICAL(&s_sec_mux);
+    const bool rejected = ble_any_rejected(&s_links);
+    portEXIT_CRITICAL(&s_sec_mux);
+
+    switch (ble_delete_verdict(kind, single_cccd, rejected, forgetting())) {
+    case BLE_DELETE_IGNORE: return 0;
+    case BLE_DELETE_ABSENT: return BLE_HS_ENOENT;
+    default:                break;
+    }
+    const int rc = s_store_delete(obj_type, key);
+    return ble_delete_absent_is_ok(rc == BLE_HS_ENOENT, single_cccd) ? 0 : rc;
+}
+
 /* Retire la liaison d'une adresse en la gardant de côté. */
 static bool bond_set_aside(uint16_t conn, const ble_addr_t *addr)
 {
     saved_bond_t b = {};
     struct ble_store_key_sec key = {};
     key.peer_addr = *addr;
+    b.addr = *addr;
     b.has_our = ble_store_read_our_sec(&key, &b.our) == 0;
     b.has_peer = ble_store_read_peer_sec(&key, &b.peer) == 0;
     struct ble_store_key_rpa_rec rpa_key = {};
     rpa_key.peer_rpa_addr = *addr;
     b.has_rpa = ble_store_read_rpa_rec(&rpa_key, &b.rpa) == 0;
     if (!b.has_our && !b.has_peer) return false;
-    b.active = true;
-    b.conn = conn;
 
     portENTER_CRITICAL(&s_sec_mux);
-    const bool free_slot = !s_saved.active;
-    if (free_slot) s_saved = b;
-    portEXIT_CRITICAL(&s_sec_mux);
-    return free_slot;
-}
-
-/* Fin du réappairage de ce lien : liaison rendue (restore) ou oubliée. */
-static void bond_settle(uint16_t conn, bool restore)
-{
-    saved_bond_t b;
-    portENTER_CRITICAL(&s_sec_mux);
-    const bool mine = s_saved.active && s_saved.conn == conn;
-    if (mine) {
-        b = s_saved;
-        s_saved = {};
+    const bool ok = ble_aside_may_take(&s_aside, &s_passkey, forgetting(), conn, now_ms());
+    if (ok) {
+        ble_aside_take(&s_aside, conn);
+        s_saved = b;
     }
     portEXIT_CRITICAL(&s_sec_mux);
-    if (!mine || !restore) return;
+    return ok;
+}
 
-    int rc = 0;
-    if (b.has_our) rc |= ble_store_write_our_sec(&b.our);
-    if (b.has_peer) rc |= ble_store_write_peer_sec(&b.peer);
-    if (b.has_rpa) rc |= ble_store_write_rpa_rec(&b.rpa);
+/* La liaison rendue est-elle bien celle du stockage ? */
+static bool bond_read_back(const saved_bond_t *b)
+{
+    struct ble_store_key_sec key = {};
+    struct ble_store_value_sec v = {};
+    key.peer_addr = b->addr;
+    if (b->has_our && (ble_store_read_our_sec(&key, &v) != 0 ||
+                       memcmp(v.ltk, b->our.ltk, sizeof(v.ltk)) != 0)) {
+        return false;
+    }
+    if (b->has_peer && (ble_store_read_peer_sec(&key, &v) != 0 ||
+                        memcmp(v.ltk, b->peer.ltk, sizeof(v.ltk)) != 0)) {
+        return false;
+    }
+    return true;
+}
+
+/* Fin du réappairage de ce lien : liaison rendue ou oubliée. */
+static void bond_settle(uint16_t conn, bool failed)
+{
+    /* Seule la tâche NimBLE appelle : la liaison ne change pas entre les deux
+     * prises du verrou, sinon par un oubli, qui l'emporte. */
+    portENTER_CRITICAL(&s_sec_mux);
+    const bool mine = s_aside.active && s_aside.conn == conn;
+    const saved_bond_t b = s_saved;
+    portEXIT_CRITICAL(&s_sec_mux);
+    if (!mine) return;
+
+    const bool has_bond = peer_is_bonded(&b.addr);
+
+    portENTER_CRITICAL(&s_sec_mux);
+    const ble_aside_end_t end = ble_aside_settle(&s_aside, conn, failed, has_bond,
+                                                 forgetting());
+    if (end != BLE_ASIDE_NOT_MINE) s_saved = {};
+    portEXIT_CRITICAL(&s_sec_mux);
+    if (end != BLE_ASIDE_RESTORE) return;
+
+    /* Les codes de retour ne disent pas tout : le stockage est relu */
+    if (b.has_our) ble_store_write_our_sec(&b.our);
+    if (b.has_peer) ble_store_write_peer_sec(&b.peer);
+    if (b.has_rpa) ble_store_write_rpa_rec(&b.rpa);
     ESP_LOGW(TAG, "Réappairage non abouti : ancienne liaison %s",
-             rc == 0 ? "rendue" : "NON rendue entièrement");
+             bond_read_back(&b) ? "rendue" : "NON rendue");
 }
 
 /* Table pleine : le nouvel appareil est refusé, aucun ancien n'est évincé. */
@@ -224,6 +295,15 @@ static int store_status_cb(struct ble_store_status_event *event, void *arg)
     if (event->event_code == BLE_STORE_EVENT_FULL) {
         const int type = event->full.obj_type;
         if (type != BLE_STORE_OBJ_TYPE_OUR_SEC && type != BLE_STORE_OBJ_TYPE_PEER_SEC) {
+            return 0;
+        }
+        /* La pile compte les procédures en cours comme des liaisons : seules
+         * les liaisons enregistrées décident. L'écriture reste bornée par la
+         * table (ESTORE_CAP). */
+        int ours = 0, peers = 0;
+        if (ble_store_util_count(BLE_STORE_OBJ_TYPE_OUR_SEC, &ours) == 0 &&
+            ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC, &peers) == 0 &&
+            ours < CONFIG_BT_NIMBLE_MAX_BONDS && peers < CONFIG_BT_NIMBLE_MAX_BONDS) {
             return 0;
         }
         struct ble_gap_conn_desc desc;
@@ -295,13 +375,35 @@ void bmu_ble_get_pairing_status(bmu_ble_pairing_status_t *out)
     out->forget = (bmu_ble_forget_state_t)s_forget.load();
 }
 
+static bool links_empty(void)
+{
+    portENTER_CRITICAL(&s_sec_mux);
+    const bool empty = ble_links_empty(&s_links);
+    portEXIT_CRITICAL(&s_sec_mux);
+    return empty;
+}
+
+/* Exécutée avec s_forget à RUNNING : le filtre refuse toute nouvelle clé, aucun
+ * code ni mise de côté n'est accepté et les connexions entrantes sont coupées. */
 static bool forget_all(void)
 {
-    /* La liaison mise de côté ne doit pas revenir à la déconnexion */
+    /* La liaison mise de côté ne doit pas revenir */
+    uint16_t conns[BLE_LOGIC_MAX_LINKS];
+    int nc = 0;
     portENTER_CRITICAL(&s_sec_mux);
+    s_aside = {};
     s_saved = {};
     ble_window_close(&s_window);
+    for (int i = 0; i < BLE_LOGIC_MAX_LINKS; i++) {
+        if (s_links.link[i].used) conns[nc++] = s_links.link[i].conn;
+    }
     portEXIT_CRITICAL(&s_sec_mux);
+    for (int i = 0; i < nc; i++) drop_link(conns[i]);
+
+    /* Attente bornée de la fin des liens (5 s) */
+    for (int i = 0; i < 100 && !links_empty(); i++) vTaskDelay(pdMS_TO_TICKS(50));
+    const bool closed = links_empty();
+    if (!closed) ESP_LOGE(TAG, "Liens encore ouverts avant l'effacement");
 
     ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
     int n = 0;
@@ -310,16 +412,6 @@ static bool forget_all(void)
         const int rc = ble_gap_unpair(&peers[i]); /* coupe aussi le lien */
         if (rc != 0) ESP_LOGE(TAG, "ble_gap_unpair rc=%d", rc);
     }
-
-    /* Les liens restants (adresse non résolue) sont coupés aussi */
-    uint16_t conns[BLE_LOGIC_MAX_LINKS];
-    int nc = 0;
-    portENTER_CRITICAL(&s_sec_mux);
-    for (int i = 0; i < BLE_LOGIC_MAX_LINKS; i++) {
-        if (s_links.link[i].used) conns[nc++] = s_links.link[i].conn;
-    }
-    portEXIT_CRITICAL(&s_sec_mux);
-    for (int i = 0; i < nc; i++) drop_link(conns[i]);
 
     /* Restes et orphelins. Une clé nulle vaut joker pour les clés et les
      * abonnements ; pour les adresses elle ne retrouve que celles à champ nul,
@@ -338,7 +430,7 @@ static bool forget_all(void)
         }
     }
 
-    return ok && bond_count() == 0;
+    return ok && closed && bond_count() == 0;
 }
 
 static void forget_task(void *arg)
@@ -376,7 +468,8 @@ bool bmu_ble_switch_rate_ok(uint16_t conn_handle, bool on)
 
 static void on_passkey_action(uint16_t conn, uint8_t action)
 {
-    bool accept = false;
+    ble_code_verdict_t verdict = BLE_CODE_REFUSE;
+    uint16_t holder = 0;
     struct ble_sm_io io = {};
     io.action = action;
 
@@ -384,20 +477,17 @@ static void on_passkey_action(uint16_t conn, uint8_t action)
         uint32_t code = 0;
         while (!ble_passkey_from_random(esp_random(), &code)) { }
         portENTER_CRITICAL(&s_sec_mux);
-        const int64_t now = now_ms();
-        accept = ble_passkey_may_start(&s_window, &s_passkey, conn, now);
-        if (accept) {
-            ble_passkey_start(&s_passkey, conn, code, now);
-        } else if (ble_window_is_open(&s_window, now)) {
-            s_window.refused_other = true; /* dit à l'écran */
-        }
+        verdict = ble_code_request(&s_window, &s_passkey, &s_aside, forgetting(), conn,
+                                   code, now_ms());
+        holder = s_aside.conn;
         portEXIT_CRITICAL(&s_sec_mux);
         io.passkey = code;
     }
 
-    if (!accept) {
+    if (verdict != BLE_CODE_ACCEPT) {
         ESP_LOGW(TAG, "Appairage refusé conn=%d action=%d (fenêtre fermée ou occupée)",
                  conn, action);
+        if (verdict == BLE_CODE_REFUSE_DROP_HOLDER) drop_link(holder);
         drop_link(conn);
         return;
     }
@@ -529,7 +619,7 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
             const bool window_open = ble_window_is_open(&s_window, now_ms());
             const bool tracked = ble_link_add(&s_links, conn, now_ms());
             portEXIT_CRITICAL(&s_sec_mux);
-            if (!tracked) drop_link(conn);
+            if (!tracked || forgetting()) drop_link(conn);
 
             struct ble_gap_conn_desc desc;
             const bool found = tracked && ble_gap_conn_find(conn, &desc) == 0;
@@ -594,8 +684,19 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_PARING_COMPLETE: /* orthographe de NimBLE */
-        /* En cas de succès, ENC_CHANGE suit et ferme la fenêtre. */
-        if (event->pairing_complete.status != 0) {
+        /* En cas de succès, ENC_CHANGE suit et ferme la fenêtre. Émis avant
+         * l'enregistrement des clés et des abonnements : un lien sans code est
+         * marqué ici. */
+        if (event->pairing_complete.status == 0) {
+            struct ble_gap_conn_desc desc;
+            if (ble_gap_conn_find(event->pairing_complete.conn_handle, &desc) == 0 &&
+                !desc.sec_state.authenticated) {
+                portENTER_CRITICAL(&s_sec_mux);
+                ble_link_t *link = ble_link_find(&s_links, event->pairing_complete.conn_handle);
+                if (link) link->rejected = true;
+                portEXIT_CRITICAL(&s_sec_mux);
+            }
+        } else {
             portENTER_CRITICAL(&s_sec_mux);
             ble_pairing_failed(&s_window, &s_passkey, event->pairing_complete.conn_handle,
                                now_ms());
@@ -718,11 +819,13 @@ esp_err_t bmu_ble_init(bmu_protection_ctx_t *prot,
     ble_store_config_init();
     s_store_write = ble_hs_cfg.store_write_cb;
     s_store_read = ble_hs_cfg.store_read_cb;
-    if (s_store_write == NULL || s_store_read == NULL) {
+    s_store_delete = ble_hs_cfg.store_delete_cb;
+    if (s_store_write == NULL || s_store_read == NULL || s_store_delete == NULL) {
         ESP_LOGE(TAG, "Stockage des liaisons absent");
         return ESP_FAIL;
     }
     ble_hs_cfg.store_write_cb = store_write_filtered;
+    ble_hs_cfg.store_delete_cb = store_delete_filtered;
     ble_hs_cfg.store_status_cb = store_status_cb;
 
     /* 3. Security Manager : Secure Connections, code affiché (MITM).

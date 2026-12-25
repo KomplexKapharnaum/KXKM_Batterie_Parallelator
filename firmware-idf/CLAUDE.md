@@ -106,8 +106,13 @@ partitions of `partitions.csv` are no longer used; the table is unchanged.
   peer address need an existing bond; a full CCCD table is not an error. A full
   bond table refuses the new device (no eviction).
 - Re-pairing a known address needs the window and a code-based request. The old
-  bond is set aside and restored if the pairing does not complete (its CCCDs
-  are lost; a power cut in between loses the bond).
+  bond is set aside and restored if the pairing does not complete, unless the
+  address got a new bond meanwhile (its CCCDs are lost; a power cut in between
+  loses the bond). While a bond is aside, a code request from another link
+  disconnects the holder, which restores it.
+- While a link without a code is around, CCCD and peer address writes and
+  deletions are ignored.
+- "Forget all devices" drops every link first; no key is written meanwhile.
 - Every writable characteristic requires an authenticated link and a 16-byte
   key. All reads are open, battery labels and device name included.
 - ON commands: one per `CONFIG_BMU_BLE_SWITCH_MIN_INTERVAL_MS` per link; OFF is
@@ -124,13 +129,14 @@ partitions of `partitions.csv` are no longer used; the table is unchanged.
 
 ### Known limits
 
-- The NimBLE host runs a single security procedure (`BLE_SM_MAX_PROCS` = 1) and
-  reports no event when a pairing starts. A stranger who starts one and stays
-  silent blocks encryption for every other link, OFF included, until it is
-  disconnected: `CONFIG_BMU_BLE_UNPAIRED_TIMEOUT_S` (30 s), or
-  `CONFIG_BMU_BLE_UNPAIRED_SHORT_S` (5 s) when the window is closed and a
-  paired device is recognised. He can reconnect and start again. The touch
-  screen is not affected.
+- The stack runs one security procedure by default, and a paired phone's key
+  request is then left unanswered (not replayed) while a stranger holds it. The
+  project `CMakeLists.txt` defines `MYNEWT_VAL_BLE_SM_MAX_PROCS` as
+  `CONFIG_BT_NIMBLE_MAX_CONNECTIONS` for the whole build, and `bmu_ble.cpp`
+  fails to compile otherwise. The stack counts pending procedures as bonds when
+  checking for room; the application decides on the stored bonds only.
+- Only one pairing code is shown at a time: a stranger pairing during the window
+  can make the legitimate phone be refused.
 - A stranger reconnecting in a loop can occupy the three connections.
 - The ON rate limit is per link.
 

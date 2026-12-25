@@ -122,6 +122,81 @@ static inline bool ble_pairing_failed(ble_pairing_window_t *w, ble_passkey_t *p,
     return true;
 }
 
+/* ── Liaison mise de côté pendant un réappairage ─────────────────── */
+
+typedef struct {
+    bool     active;
+    uint16_t conn; /**< Lien qui détient la liaison retirée */
+} ble_aside_t;
+
+/**
+ * Une liaison ne se retire que si aucune autre n'est de côté, aucun code n'est
+ * en cours sur un autre lien et aucun oubli n'est demandé.
+ */
+static inline bool ble_aside_may_take(const ble_aside_t *a, const ble_passkey_t *p,
+                                      bool forgetting, uint16_t conn, int64_t now_ms)
+{
+    if (forgetting || a->active) return false;
+    return !p->active || p->conn == conn || now_ms >= p->until_ms;
+}
+
+static inline void ble_aside_take(ble_aside_t *a, uint16_t conn)
+{
+    a->active = true;
+    a->conn = conn;
+}
+
+typedef enum {
+    BLE_ASIDE_NOT_MINE = 0,
+    BLE_ASIDE_RESTORE,
+    BLE_ASIDE_DISCARD,
+} ble_aside_end_t;
+
+/**
+ * Fin du réappairage d'un lien. L'ancienne liaison n'est rendue que si
+ * l'appairage a échoué, que son adresse n'en a pas retrouvé une (elle serait
+ * écrasée) et qu'aucun oubli n'est en cours.
+ */
+static inline ble_aside_end_t ble_aside_settle(ble_aside_t *a, uint16_t conn, bool failed,
+                                               bool addr_has_bond, bool forgetting)
+{
+    if (!a->active || a->conn != conn) return BLE_ASIDE_NOT_MINE;
+    a->active = false;
+    return failed && !addr_has_bond && !forgetting ? BLE_ASIDE_RESTORE : BLE_ASIDE_DISCARD;
+}
+
+typedef enum {
+    BLE_CODE_ACCEPT = 0,
+    BLE_CODE_REFUSE,            /**< Couper le demandeur */
+    BLE_CODE_REFUSE_DROP_HOLDER,/**< Couper aussi le détenteur de la liaison */
+} ble_code_verdict_t;
+
+/**
+ * Demande de code d'un lien. Fenêtre ouverte, un autre lien détenteur d'une
+ * liaison de côté est coupé : sa procédure a pu disparaître sans événement, et
+ * sa coupure rend la liaison. Un code actif remplacé sur le même lien compte un
+ * échec.
+ */
+static inline ble_code_verdict_t ble_code_request(ble_pairing_window_t *w, ble_passkey_t *p,
+                                                  const ble_aside_t *a, bool forgetting,
+                                                  uint16_t conn, uint32_t code,
+                                                  int64_t now_ms)
+{
+    if (forgetting) return BLE_CODE_REFUSE;
+    if (a->active && a->conn != conn) {
+        if (!ble_window_is_open(w, now_ms)) return BLE_CODE_REFUSE;
+        w->refused_other = true;
+        return BLE_CODE_REFUSE_DROP_HOLDER;
+    }
+    if (p->active && p->conn == conn) ble_pairing_failed(w, p, conn, now_ms);
+    if (!ble_passkey_may_start(w, p, conn, now_ms)) {
+        if (ble_window_is_open(w, now_ms)) w->refused_other = true;
+        return BLE_CODE_REFUSE;
+    }
+    ble_passkey_start(p, conn, code, now_ms);
+    return BLE_CODE_ACCEPT;
+}
+
 /* ── Liens ───────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -161,6 +236,22 @@ static inline bool ble_link_add(ble_links_t *l, uint16_t conn, int64_t now_ms)
     return true;
 }
 
+static inline bool ble_links_empty(const ble_links_t *l)
+{
+    for (int i = 0; i < BLE_LOGIC_MAX_LINKS; i++) {
+        if (l->link[i].used) return false;
+    }
+    return true;
+}
+
+static inline bool ble_any_rejected(const ble_links_t *l)
+{
+    for (int i = 0; i < BLE_LOGIC_MAX_LINKS; i++) {
+        if (l->link[i].used && l->link[i].rejected) return true;
+    }
+    return false;
+}
+
 static inline void ble_link_remove(ble_links_t *l, uint16_t conn)
 {
     ble_link_t *s = ble_link_find(l, conn);
@@ -177,9 +268,8 @@ static inline bool ble_link_unpaired_expired(const ble_link_t *s, const ble_pass
 }
 
 /**
- * Délai laissé à un lien non appairé. La pile ne mène qu'une procédure de
- * sécurité à la fois (BLE_SM_MAX_PROCS = 1) : fenêtre fermée, un inconnu est
- * coupé vite dès qu'un appareil lié est là.
+ * Délai laissé à un lien non appairé : fenêtre fermée, un inconnu est coupé
+ * vite dès qu'un appareil lié est là, et libère sa place.
  */
 static inline int64_t ble_unpaired_timeout_ms(const ble_links_t *l, const ble_link_t *s,
                                               bool window_open, int64_t long_ms,
@@ -295,6 +385,8 @@ typedef struct {
     bool    sc;            /**< Clés seulement */
     uint8_t key_size;      /**< Clés seulement */
     bool    peer_bonded;   /**< CCCD et adresse : une liaison existe */
+    bool    link_rejected; /**< CCCD et adresse : un lien sans code est là */
+    bool    forgetting;    /**< Oubli de tous les appareils en cours */
 } ble_record_t;
 
 typedef enum {
@@ -312,14 +404,44 @@ static inline ble_store_verdict_t ble_store_verdict(const ble_record_t *r)
 {
     switch (r->kind) {
     case BLE_REC_KEY:
-        return !r->addr_zero && r->authenticated && r->sc && r->key_size == BLE_KEY_SIZE
+        return !r->forgetting && !r->addr_zero && r->authenticated && r->sc &&
+                       r->key_size == BLE_KEY_SIZE
                    ? BLE_STORE_PASS : BLE_STORE_REFUSE;
     case BLE_REC_CCCD:
     case BLE_REC_PEER_ADDR:
-        return !r->addr_zero && r->peer_bonded ? BLE_STORE_PASS : BLE_STORE_SKIP;
+        return !r->forgetting && !r->link_rejected && !r->addr_zero && r->peer_bonded
+                   ? BLE_STORE_PASS : BLE_STORE_SKIP;
     case BLE_REC_LOCAL_IRK:
         return BLE_STORE_PASS;
     default:
         return BLE_STORE_REFUSE;
     }
+}
+
+/* ── Suppressions ────────────────────────────────────────────────── */
+
+/*
+ * La pile supprime en boucle tant que le rappel rend 0 : seule la suppression
+ * d'UN abonnement désigné (adresse et caractéristique) peut répondre « fait »
+ * sans rien avoir supprimé. Toute autre doit finir par « absent ».
+ */
+typedef enum {
+    BLE_DELETE_PASS = 0, /**< Supprimer */
+    BLE_DELETE_IGNORE,   /**< Ne rien faire, répondre « fait » */
+    BLE_DELETE_ABSENT,   /**< Ne rien faire, répondre « absent » */
+} ble_delete_verdict_t;
+
+static inline ble_delete_verdict_t ble_delete_verdict(ble_record_kind_t kind, bool single_cccd,
+                                                      bool link_rejected, bool forgetting)
+{
+    if (forgetting || !link_rejected) return BLE_DELETE_PASS;
+    if (kind == BLE_REC_CCCD) return single_cccd ? BLE_DELETE_IGNORE : BLE_DELETE_ABSENT;
+    if (kind == BLE_REC_PEER_ADDR) return BLE_DELETE_ABSENT;
+    return BLE_DELETE_PASS;
+}
+
+/** Se désabonner d'un abonnement non mémorisé n'est pas une erreur. */
+static inline bool ble_delete_absent_is_ok(bool absent, bool single_cccd)
+{
+    return absent && single_cccd;
 }

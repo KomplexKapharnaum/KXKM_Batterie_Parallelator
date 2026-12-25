@@ -64,10 +64,29 @@ static void test_passkey_one_at_a_time(void)
 {
     ble_pairing_window_t w = {};
     ble_passkey_t p = {};
+    ble_aside_t a = {};
     ble_window_open(&w, 0, 60000);
-    ble_passkey_start(&p, 1, 42, 0);
-    TEST_ASSERT_TRUE(ble_passkey_may_start(&w, &p, 1, 100));
-    TEST_ASSERT_FALSE(ble_passkey_may_start(&w, &p, 2, 100));
+    TEST_ASSERT_EQUAL_INT(BLE_CODE_ACCEPT, ble_code_request(&w, &p, &a, false, 1, 42, 0));
+    TEST_ASSERT_EQUAL_INT(BLE_CODE_REFUSE, ble_code_request(&w, &p, &a, false, 2, 43, 100));
+    TEST_ASSERT_TRUE(w.refused_other);
+    TEST_ASSERT_EQUAL_UINT8(0, w.failures);
+    TEST_ASSERT_EQUAL_UINT32(42, p.code);
+}
+
+static void test_replaced_code_counts_a_failure(void)
+{
+    ble_pairing_window_t w = {};
+    ble_passkey_t p = {};
+    ble_aside_t a = {};
+    ble_window_open(&w, 0, 60000);
+    ble_code_request(&w, &p, &a, false, 1, 1, 0);
+    TEST_ASSERT_EQUAL_INT(BLE_CODE_ACCEPT, ble_code_request(&w, &p, &a, false, 1, 2, 10));
+    TEST_ASSERT_EQUAL_UINT8(1, w.failures);
+    TEST_ASSERT_EQUAL_INT(BLE_CODE_ACCEPT, ble_code_request(&w, &p, &a, false, 1, 3, 20));
+    /* Troisième échec : la fenêtre se ferme, plus de code */
+    TEST_ASSERT_EQUAL_INT(BLE_CODE_REFUSE, ble_code_request(&w, &p, &a, false, 1, 4, 30));
+    TEST_ASSERT_FALSE(p.active);
+    TEST_ASSERT_TRUE(ble_window_blocked(&w, 40));
 }
 
 static void test_passkey_cleared_by_owner_only_and_expires(void)
@@ -263,6 +282,143 @@ static void test_repeat_pairing_refused(void)
     TEST_ASSERT_FALSE(ble_repeat_pairing_allowed(&r));
     r = good_repeat(); r.key_size = 7;
     TEST_ASSERT_FALSE(ble_repeat_pairing_allowed(&r));
+}
+
+/* ── Liaison mise de côté (M1) ───────────────────────────────────── */
+
+static void test_aside_restored_after_failure(void)
+{
+    ble_aside_t a = {};
+    ble_passkey_t p = {};
+    TEST_ASSERT_TRUE(ble_aside_may_take(&a, &p, false, 1, 0));
+    ble_aside_take(&a, 1);
+    TEST_ASSERT_EQUAL_INT(BLE_ASIDE_RESTORE, ble_aside_settle(&a, 1, true, false, false));
+    TEST_ASSERT_EQUAL_INT(BLE_ASIDE_NOT_MINE, ble_aside_settle(&a, 1, true, false, false));
+}
+
+static void test_aside_not_restored_over_new_bond_or_success(void)
+{
+    ble_aside_t a = {};
+    ble_aside_take(&a, 1);
+    TEST_ASSERT_EQUAL_INT(BLE_ASIDE_DISCARD, ble_aside_settle(&a, 1, true, true, false));
+    ble_aside_take(&a, 1);
+    TEST_ASSERT_EQUAL_INT(BLE_ASIDE_DISCARD, ble_aside_settle(&a, 1, false, false, false));
+}
+
+static void test_aside_two_links(void)
+{
+    ble_aside_t a = {};
+    ble_passkey_t p = {};
+    ble_aside_take(&a, 1);
+    TEST_ASSERT_FALSE(ble_aside_may_take(&a, &p, false, 2, 0));
+    TEST_ASSERT_EQUAL_INT(BLE_ASIDE_NOT_MINE, ble_aside_settle(&a, 2, true, false, false));
+    TEST_ASSERT_TRUE(a.active);
+
+    a = ble_aside_t{};
+    ble_passkey_start(&p, 2, 42, 0);
+    TEST_ASSERT_FALSE(ble_aside_may_take(&a, &p, false, 1, 100)); /* code ailleurs */
+    TEST_ASSERT_TRUE(ble_aside_may_take(&a, &p, false, 2, 100));
+    TEST_ASSERT_TRUE(ble_aside_may_take(&a, &p, false, 1, BLE_PASSKEY_TIMEOUT_MS));
+}
+
+/* La procédure du détenteur a disparu sans événement : la demande d'un autre
+ * lien le coupe, fenêtre ouverte seulement. */
+static void test_aside_silent_holder_is_dropped(void)
+{
+    ble_pairing_window_t w = {};
+    ble_passkey_t p = {};
+    ble_aside_t a = {};
+    ble_window_open(&w, 0, 60000);
+    ble_aside_take(&a, 1);
+    TEST_ASSERT_EQUAL_INT(BLE_CODE_REFUSE_DROP_HOLDER,
+                          ble_code_request(&w, &p, &a, false, 2, 42, 100));
+    TEST_ASSERT_FALSE(p.active);
+    TEST_ASSERT_EQUAL_INT(BLE_CODE_ACCEPT, ble_code_request(&w, &p, &a, false, 1, 42, 100));
+    TEST_ASSERT_EQUAL_INT(BLE_CODE_REFUSE, ble_code_request(&w, &p, &a, false, 2, 43, 60000));
+}
+
+/* Table pleine : la place libérée ne doit pas être prise par un autre. */
+static void test_aside_slot_not_given_away(void)
+{
+    ble_pairing_window_t w = {};
+    ble_passkey_t p = {};
+    ble_aside_t a = {};
+    ble_window_open(&w, 0, 60000);
+    ble_aside_take(&a, 1);
+    TEST_ASSERT_NOT_EQUAL(BLE_CODE_ACCEPT, ble_code_request(&w, &p, &a, false, 2, 42, 0));
+    a.active = false;
+    TEST_ASSERT_EQUAL_INT(BLE_CODE_ACCEPT, ble_code_request(&w, &p, &a, false, 2, 42, 0));
+}
+
+/* ── Oubli concurrent (B1) ───────────────────────────────────────── */
+
+static void test_forget_wins(void)
+{
+    ble_pairing_window_t w = {};
+    ble_passkey_t p = {};
+    ble_aside_t a = {};
+    ble_window_open(&w, 0, 60000);
+    TEST_ASSERT_EQUAL_INT(BLE_CODE_REFUSE, ble_code_request(&w, &p, &a, true, 1, 42, 0));
+    TEST_ASSERT_FALSE(ble_aside_may_take(&a, &p, true, 1, 0));
+    ble_aside_take(&a, 1);
+    TEST_ASSERT_EQUAL_INT(BLE_ASIDE_DISCARD, ble_aside_settle(&a, 1, true, false, true));
+
+    ble_record_t r = good_key();
+    r.forgetting = true;
+    TEST_ASSERT_EQUAL_INT(BLE_STORE_REFUSE, ble_store_verdict(&r));
+    r = ble_record_t{};
+    r.kind = BLE_REC_CCCD;
+    r.peer_bonded = true;
+    r.forgetting = true;
+    TEST_ASSERT_EQUAL_INT(BLE_STORE_SKIP, ble_store_verdict(&r));
+    TEST_ASSERT_EQUAL_INT(BLE_DELETE_PASS,
+                          ble_delete_verdict(BLE_REC_CCCD, false, true, true));
+}
+
+static void test_links_empty(void)
+{
+    ble_links_t l = {};
+    TEST_ASSERT_TRUE(ble_links_empty(&l));
+    ble_link_add(&l, 1, 0);
+    TEST_ASSERT_FALSE(ble_links_empty(&l));
+}
+
+/* ── Lien sans code (B2) et désabonnement (B5) ───────────────────── */
+
+static void test_rejected_link_freezes_cccd_and_address(void)
+{
+    ble_links_t l = {};
+    ble_link_add(&l, 1, 0);
+    TEST_ASSERT_FALSE(ble_any_rejected(&l));
+    ble_link_find(&l, 1)->rejected = true;
+    TEST_ASSERT_TRUE(ble_any_rejected(&l));
+
+    const ble_record_kind_t kinds[] = { BLE_REC_CCCD, BLE_REC_PEER_ADDR };
+    for (int k = 0; k < 2; k++) {
+        ble_record_t r = {};
+        r.kind = kinds[k];
+        r.peer_bonded = true;
+        r.link_rejected = true;
+        TEST_ASSERT_EQUAL_INT(BLE_STORE_SKIP, ble_store_verdict(&r));
+    }
+    TEST_ASSERT_EQUAL_INT(BLE_DELETE_IGNORE,
+                          ble_delete_verdict(BLE_REC_CCCD, true, true, false));
+    TEST_ASSERT_EQUAL_INT(BLE_DELETE_PASS,
+                          ble_delete_verdict(BLE_REC_CCCD, true, false, false));
+    TEST_ASSERT_EQUAL_INT(BLE_DELETE_PASS,
+                          ble_delete_verdict(BLE_REC_KEY, false, true, false));
+}
+
+/* Une suppression en boucle doit toujours finir par « absent ». */
+static void test_delete_loops_terminate(void)
+{
+    TEST_ASSERT_EQUAL_INT(BLE_DELETE_ABSENT,
+                          ble_delete_verdict(BLE_REC_CCCD, false, true, false));
+    TEST_ASSERT_EQUAL_INT(BLE_DELETE_ABSENT,
+                          ble_delete_verdict(BLE_REC_PEER_ADDR, false, true, false));
+    TEST_ASSERT_FALSE(ble_delete_absent_is_ok(true, false));
+    TEST_ASSERT_TRUE(ble_delete_absent_is_ok(true, true));
+    TEST_ASSERT_FALSE(ble_delete_absent_is_ok(false, true));
 }
 
 /* ── Échecs de code (C7) ─────────────────────────────────────────── */
@@ -479,6 +635,16 @@ int main(void)
     RUN_TEST(test_window_close);
     RUN_TEST(test_passkey_range);
     RUN_TEST(test_passkey_one_at_a_time);
+    RUN_TEST(test_replaced_code_counts_a_failure);
+    RUN_TEST(test_aside_restored_after_failure);
+    RUN_TEST(test_aside_not_restored_over_new_bond_or_success);
+    RUN_TEST(test_aside_two_links);
+    RUN_TEST(test_aside_silent_holder_is_dropped);
+    RUN_TEST(test_aside_slot_not_given_away);
+    RUN_TEST(test_forget_wins);
+    RUN_TEST(test_links_empty);
+    RUN_TEST(test_rejected_link_freezes_cccd_and_address);
+    RUN_TEST(test_delete_loops_terminate);
     RUN_TEST(test_passkey_cleared_by_owner_only_and_expires);
     RUN_TEST(test_unpaired_link_is_dropped);
     RUN_TEST(test_secured_or_pairing_link_is_kept);
